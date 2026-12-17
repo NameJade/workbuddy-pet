@@ -5,7 +5,7 @@
 import { app, BrowserWindow, Menu, ipcMain, screen, globalShortcut, powerMonitor } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
@@ -38,6 +38,7 @@ const DEFAULTS = {
   autoChar: true,
   balance: 2000, // 剩余余额（可手动设置，之后的消耗自动扣减）
   usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
+  userQuit: false, // 本轮 WorkBuddy 会话内被用户手动退出（伴生脚本据此跳过自动拉起）
 };
 
 function log(...args) {
@@ -130,6 +131,57 @@ let bossRegistered = false;
 let statsReqSeq = 0;
 let statsWaiters = [];
 let quitting = false;
+
+// ---------- 跟随 WorkBuddy 生命周期 ----------
+// 检测到 WorkBuddy 运行过之后，若 WorkBuddy 连续消失超过 WB_FOLLOW_MS，
+// 桌宠正常退出（写 exit.flag，看门狗不会重启）。"随 WorkBuddy 启动"仍由伴生脚本负责。
+const WB_PROC_NAME = process.env.WBPET_WB_NAME || 'WorkBuddy-app.exe';
+const WB_FOLLOW_MS = 15000;
+let wbSeen = false;
+let wbGoneAt = 0;
+let wbTimer = null;
+
+function wbHandleFound(found) {
+  const now = Date.now();
+  if (found) {
+    if (!wbSeen) log('wb follow: WorkBuddy detected');
+    wbSeen = true;
+    wbGoneAt = 0;
+    return;
+  }
+  if (process.env.WBPET_WB_FAKESEEN) wbSeen = true; // 测试钩子：假装见过 WorkBuddy
+  if (!wbSeen) return; // WorkBuddy 从未运行过（例如手动先开桌宠）→ 不退出
+  if (!wbGoneAt) {
+    wbGoneAt = now;
+    log('wb follow: WorkBuddy missing, grace', WB_FOLLOW_MS + 'ms');
+    return;
+  }
+  if (now - wbGoneAt >= WB_FOLLOW_MS) {
+    log('wb follow: WorkBuddy gone >', WB_FOLLOW_MS + 'ms, pet exits');
+    if (wbTimer) clearInterval(wbTimer);
+    wbTimer = null;
+    app.quit();
+  }
+}
+
+function checkWorkBuddy() {
+  if (quitting) return;
+  execFile(
+    'tasklist',
+    ['/FI', `IMAGENAME eq ${WB_PROC_NAME}`, '/FO', 'CSV', '/NH'],
+    { timeout: 4000, windowsHide: true },
+    (err, stdout) => {
+      if (err) return; // 查询失败时保持现状
+      wbHandleFound(String(stdout).includes(WB_PROC_NAME));
+    }
+  );
+}
+
+function startWBFollow() {
+  if (process.platform !== 'win32') return;
+  wbTimer = setInterval(checkWorkBuddy, 5000);
+  log('wb follow start, proc', WB_PROC_NAME);
+}
 
 // ---------- 位置 ----------
 function petH() {
@@ -664,7 +716,12 @@ function showMenu() {
     },
     {
       label: '退出桌宠',
-      click: () => app.quit(),
+      click: () => {
+        // 手动退出：记录标记，伴生脚本在本轮 WorkBuddy 会话内不再自动拉起；
+        // 下次启动桌宠（手动双击或 WorkBuddy 新会话）时自动清除
+        state.userQuit = true;
+        app.quit();
+      },
     },
   ];
 
@@ -719,12 +776,19 @@ ipcMain.on('pet:drag-start', () => {
   const cur = screen.getCursorScreenPoint();
   const [wx, wy] = win.getPosition();
   dragOffset = { dx: wx - cur.x, dy: wy - cur.y };
-  dragTimer = setInterval(() => {
+  // 拖动跟随屏幕刷新率（60Hz→16ms，120Hz→8ms，144Hz→7ms，最高 250Hz/4ms），不人为锁 60
+  const disp = screen.getDisplayNearestPoint(cur);
+  const freq = Number(disp && disp.displayFrequency) || 60;
+  const stepMs = Math.min(16, Math.max(4, Math.round(1000 / freq)));
+  const step = () => {
     if (!win || win.isDestroyed()) return;
     const p = screen.getCursorScreenPoint();
     // 用 setBounds 固定宽高，防止拖动过程中系统改变窗口尺寸导致比例失真
     win.setBounds({ x: p.x + dragOffset.dx, y: p.y + dragOffset.dy, width: fixedW, height: fixedH });
-  }, 16);
+  };
+  step(); // 按下立即跟一步，不等第一个间隔
+  dragTimer = setInterval(step, stepMs);
+  log('drag start', freq + 'Hz', stepMs + 'ms');
 });
 
 ipcMain.on('pet:drag-end', () => {
@@ -786,10 +850,17 @@ function startWatchdog() {
 app.whenReady().then(() => {
     trimLog();
     log('app ready; electron', process.versions.electron, 'node', process.versions.node);
+    if (state.userQuit) {
+      // 任何一次启动（手动或自动）都视为恢复意愿，清除"手动退出"标记
+      state.userQuit = false;
+      saveState();
+      log('userQuit flag cleared on start');
+    }
     createWindow();
     startStatsWorker();
     startWatchdog();
     startAutoChar();
+    startWBFollow();
 
     // 全局老板键：隐藏/显示桌宠
     try {
