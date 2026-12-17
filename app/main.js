@@ -2,17 +2,22 @@
 // - 无边框透明置顶小窗，默认停靠桌面左下角
 // - 数据只读 ~/.workbuddy/workbuddy.db，不联网、不需要凭证
 // - 逐像素命中测试：角色轮廓内可交互（拖动/右键），其余区域点击穿透
-import { app, BrowserWindow, Menu, ipcMain, screen } from 'electron';
+import { app, BrowserWindow, Menu, ipcMain, screen, globalShortcut, powerMonitor } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
 import { readStats } from './stats.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(__dirname, 'wb-pet.log');
-const POLL_MS = 1500;
+const POLL_MS = 1500; // 仅在 worker 不可用时的回退轮询间隔
+
+// 老板键：全局快捷键切换桌宠显示/隐藏
+const BOSS_SHORTCUT = 'CommandOrControl+Alt+B';
+const BOSS_SHORTCUT_LABEL = 'Ctrl+Alt+B';
 
 // 用户数据目录（固定路径，不受产品名影响）
 app.setPath('userData', path.join(app.getPath('appData'), 'wb-pet'));
@@ -64,12 +69,49 @@ function loadState() {
 }
 
 let state = loadState();
+let saveTimer = null;
+
+// 原子写配置：先写临时文件再 rename 替换，避免半截文件
 function saveState() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  const json = JSON.stringify(state, null, 2);
   try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(state, null, 2));
+    const tmp = CONFIG_FILE + '.tmp';
+    fs.writeFileSync(tmp, json);
+    try {
+      fs.renameSync(tmp, CONFIG_FILE);
+    } catch {
+      // 极少数文件系统不允许 rename 覆盖：退回直接写
+      fs.writeFileSync(CONFIG_FILE, json);
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+    }
   } catch (e) {
     log('saveState fail', e.message);
   }
+}
+
+// 扣减类高频写入合并为 5 秒一次，退出/隐藏/手动设置时立即落盘
+function saveStateSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveState();
+  }, 5000);
+}
+
+function flushState() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  saveState();
 }
 
 let win = null;
@@ -79,6 +121,15 @@ let dragTimer = null;
 let dragOffset = { dx: 0, dy: 0 };
 let pollTimer = null;
 let autoCharTimer = null;
+let statsWorker = null;
+let statsFallback = false;
+let statsPausedFlag = false;
+let bossHidden = false;
+let screenLocked = false;
+let bossRegistered = false;
+let statsReqSeq = 0;
+let statsWaiters = [];
+let quitting = false;
 
 // ---------- 位置 ----------
 function petH() {
@@ -142,37 +193,157 @@ function resolvePos(char) {
 }
 
 // ---------- 统计 ----------
-function pollStats() {
-  try {
-    lastStats = readStats();
-    if (lastStats && lastStats.ok) {
-      const used = Number(lastStats.total && lastStats.total.credit) || 0;
-      // 首次运行：记下当前累计消耗做基线，余额从默认值开始
-      if (state.usedBase == null) {
+// 余额扣减：只扣 usedBase 之后的新增消耗；累计值变小（库被清理/重置）时重新对齐基线
+function applyStats(s) {
+  if (s && s.ok) {
+    const used = Number(s.total && s.total.credit) || 0;
+    if (state.usedBase == null) {
+      state.usedBase = used;
+      saveState();
+    } else if (used < Number(state.usedBase) - 0.005) {
+      log('usedBase re-anchor', state.usedBase, '->', used);
+      state.usedBase = used;
+      saveState();
+    } else {
+      const delta = used - Number(state.usedBase);
+      if (delta > 0) {
+        state.balance = Math.round(((Number(state.balance) || 0) - delta) * 100) / 100;
         state.usedBase = used;
-        saveState();
-      } else {
-        // 之后有新消耗就从余额里扣
-        const delta = used - state.usedBase;
-        if (delta > 0) {
-          state.balance = Math.round(((Number(state.balance) || 0) - delta) * 100) / 100;
-          state.usedBase = used;
-          saveState();
-          log('balance deduct', -delta, '->', state.balance);
-        }
+        saveStateSoon();
+        log('balance deduct', -delta, '->', state.balance);
       }
-      lastStats.balance = Number(state.balance) || 0;
     }
+    s.balance = Number(state.balance) || 0;
+  }
+  lastStats = s;
+  if (statsWaiters.length) {
+    const ws = statsWaiters;
+    statsWaiters = [];
+    for (const w of ws) w(s);
+  }
+  if (!bossHidden && win && !win.isDestroyed()) win.webContents.send('stats', s);
+  return s;
+}
+
+// 回退路径（worker 不可用时）：主进程内直接轮询
+function legacyPoll() {
+  if (bossHidden || screenLocked) return;
+  try {
+    applyStats(readStats());
   } catch (e) {
-    lastStats = { ok: false, error: String((e && e.message) || e) };
+    applyStats({ ok: false, error: String((e && e.message) || e) });
+  }
+}
+
+function startStatsFallback() {
+  if (statsFallback) return;
+  statsFallback = true;
+  log('stats fallback to in-main polling');
+  legacyPoll();
+  pollTimer = setInterval(legacyPoll, POLL_MS);
+}
+
+function startStatsWorker() {
+  try {
+    const w = new Worker(new URL('./stats-worker.mjs', import.meta.url));
+    statsWorker = w;
+    w.on('message', (m) => {
+      if (m && m.type === 'stats') applyStats(m.stats);
+    });
+    w.on('error', (e) => {
+      log('stats worker error', (e && e.message) || e);
+      if (!quitting) {
+        statsWorker = null;
+        startStatsFallback();
+      }
+    });
+    w.on('exit', (code) => {
+      if (quitting) return;
+      if (code !== 0) {
+        log('stats worker exited', code);
+        statsWorker = null;
+        startStatsFallback();
+      }
+    });
+    log('stats worker started');
+  } catch (e) {
+    log('stats worker spawn fail', (e && e.message) || e);
+    startStatsFallback();
+  }
+}
+
+// 暂停/恢复统计（老板键隐藏或锁屏时暂停，省 CPU；恢复时立即补一轮）
+function updateStatsPause() {
+  const pause = bossHidden || screenLocked;
+  if (statsWorker) {
+    if (statsPausedFlag !== pause) {
+      statsPausedFlag = pause;
+      try {
+        statsWorker.postMessage({ type: 'pause', paused: pause });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (pause) flushState();
+}
+
+function pushStats() {
+  if (statsWorker) {
+    try {
+      statsWorker.postMessage({ type: 'poll', id: ++statsReqSeq });
+    } catch {
+      /* ignore */
+    }
+  } else if (statsFallback && !bossHidden && !screenLocked) {
+    legacyPoll();
   }
   return lastStats;
 }
 
-function pushStats() {
-  const s = pollStats();
-  if (win && !win.isDestroyed()) win.webContents.send('stats', s);
-  return s;
+// 取一份尽可能新的统计（IPC 初始化 / 设置余额时用）
+function getStatsNow(timeoutMs = 2000) {
+  if (!statsWorker) {
+    if (!lastStats) legacyPoll();
+    return Promise.resolve(lastStats);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (s) => {
+      if (done) return;
+      done = true;
+      resolve(s);
+    };
+    statsWaiters.push(finish);
+    try {
+      statsWorker.postMessage({ type: 'poll', id: ++statsReqSeq });
+    } catch {
+      finish(lastStats);
+      return;
+    }
+    setTimeout(() => finish(lastStats), timeoutMs);
+  });
+}
+
+// 老板键：隐藏 / 显示切换
+function toggleBoss() {
+  if (!win || win.isDestroyed()) return;
+  if (bossHidden || !win.isVisible()) {
+    bossHidden = false;
+    win.show();
+    applyTop();
+    updateStatsPause();
+    pushStats();
+    if (win && !win.isDestroyed()) win.webContents.send('visibility', true);
+    log('boss key -> show');
+  } else {
+    bossHidden = true;
+    win.hide();
+    if (quotaWin && !quotaWin.isDestroyed()) quotaWin.close();
+    updateStatsPause();
+    if (win && !win.isDestroyed()) win.webContents.send('visibility', false);
+    log('boss key -> hide');
+  }
 }
 
 const fmt2 = (n) => Number(n || 0).toFixed(2);
@@ -230,6 +401,7 @@ function createWindow() {
   win.once('ready-to-show', () => {
     if (win && !win.isDestroyed()) win.show();
     if (win && !win.isDestroyed()) {
+      win.webContents.send('visibility', true);
       const b = win.getBounds();
       const wa = screen.getPrimaryDisplay().workArea;
       log('shown bounds', JSON.stringify(b), 'workArea', JSON.stringify(wa), 'char', state.char);
@@ -367,13 +539,16 @@ function promptBalance() {
   });
 }
 
-// 设置余额：同时把消耗基线对齐到当前累计值，只扣之后的新消耗
+// 设置余额：先取一份最新统计把消耗基线对齐，只扣之后的新消耗
 function setBalance(n) {
-  state.balance = Math.round(Number(n) * 100) / 100;
-  if (lastStats && lastStats.ok) state.usedBase = Number(lastStats.total && lastStats.total.credit) || 0;
-  saveState();
-  pushStats();
-  log('balance set ->', state.balance, 'base', state.usedBase);
+  const bal = Math.round(Number(n) * 100) / 100;
+  getStatsNow(1000).then((s) => {
+    state.balance = bal;
+    if (s && s.ok) state.usedBase = Number(s.total && s.total.credit) || 0;
+    saveState();
+    log('balance set ->', state.balance, 'base', state.usedBase);
+    pushStats();
+  });
 }
 
 function showMenu() {
@@ -482,6 +657,12 @@ function showMenu() {
     { label: '立即刷新', click: () => pushStats() },
     { type: 'separator' },
     {
+      label: bossRegistered
+        ? `老板键：隐藏/显示（${BOSS_SHORTCUT_LABEL}）`
+        : '老板键：隐藏/显示（快捷键注册失败）',
+      click: () => toggleBoss(),
+    },
+    {
       label: '退出桌宠',
       click: () => app.quit(),
     },
@@ -510,7 +691,10 @@ function maybeSnapshot() {
 }
 
 // ---------- IPC ----------
-ipcMain.handle('pet:stats', () => lastStats || pollStats());
+ipcMain.handle('pet:stats', async () => {
+  const s = await getStatsNow();
+  return s || lastStats;
+});
 ipcMain.handle('pet:char', () => process.env.WBPET_CHAR || state.char);
 
 ipcMain.on('pet:set-ignore', (_e, flag) => {
@@ -603,10 +787,45 @@ app.whenReady().then(() => {
     trimLog();
     log('app ready; electron', process.versions.electron, 'node', process.versions.node);
     createWindow();
-    pollTimer = setInterval(pushStats, POLL_MS);
-    pollStats();
+    startStatsWorker();
     startWatchdog();
     startAutoChar();
+
+    // 全局老板键：隐藏/显示桌宠
+    try {
+      bossRegistered = globalShortcut.register(BOSS_SHORTCUT, toggleBoss);
+      log('boss key register', BOSS_SHORTCUT, bossRegistered ? 'ok' : 'FAILED');
+    } catch (e) {
+      bossRegistered = false;
+      log('boss key register error', (e && e.message) || e);
+    }
+
+    // 锁屏时暂停统计轮询
+    try {
+      powerMonitor.on('lock-screen', () => {
+        screenLocked = true;
+        updateStatsPause();
+      });
+      powerMonitor.on('unlock-screen', () => {
+        screenLocked = false;
+        updateStatsPause();
+        pushStats();
+      });
+    } catch {
+      /* ignore */
+    }
+
+    // 测试钩子：WBPET_BOSS_TEST=1 自动走一遍 隐藏→显示，日志记录可见性
+    if (process.env.WBPET_BOSS_TEST) {
+      setTimeout(() => {
+        toggleBoss();
+        log('boss test hidden visible =', win && !win.isDestroyed() && win.isVisible());
+        setTimeout(() => {
+          toggleBoss();
+          log('boss test shown visible =', win && !win.isDestroyed() && win.isVisible());
+        }, 800);
+      }, 2500);
+    }
 
     // 测试钩子：WBPET_QUOTA_WIN=1 时自动弹出余额设置窗（自检用）；
     // 配合 WBPET_QUOTA_TESTVAL=数值 可自动填值保存，验证完整保存链路
@@ -650,7 +869,23 @@ app.whenReady().then(() => {
   });
 
   app.on('before-quit', () => {
+    quitting = true;
     if (pollTimer) clearInterval(pollTimer);
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    saveState(); // 落盘挂起的扣减
+    try {
+      if (statsWorker) statsWorker.terminate();
+    } catch {
+      /* ignore */
+    }
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      /* ignore */
+    }
     if (dragTimer) clearInterval(dragTimer);
     if (autoCharTimer) clearInterval(autoCharTimer);
     // 正常退出标记：看门狗看到后不再拉起并自行退出

@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('pet', {
   onStats: (cb) => ipcRenderer.on('stats', (_e, d) => cb(d)),
   onChar: (cb) => ipcRenderer.on('char', (_e, id) => cb(id)),
+  onVisibility: (cb) => ipcRenderer.on('visibility', (_e, v) => cb(!!v)),
   stats: () => ipcRenderer.invoke('pet:stats'),
   char: () => ipcRenderer.invoke('pet:char'),
   setIgnore: (flag) => ipcRenderer.send('pet:set-ignore', !!flag),

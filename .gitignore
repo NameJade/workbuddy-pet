@@ -1,3 +1,4 @@
 runtime/
 app/*.log
 app/*.flag
+assets-original/

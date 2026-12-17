@@ -1,4 +1,5 @@
 import { CHARS, getChar } from './chars.mjs';
+import { MASKS, MASK_CELL } from './masks.mjs';
 
 const $ = (id) => document.getElementById(id);
 const stage = $('stage');
@@ -17,9 +18,15 @@ const ALPHA_THRESHOLD = 24;
 
 let cur = null;
 let textScale = 1; // 角色级文字缩放（平板在立绘中占比不同）
-let mask = null;
+let mask = null; // 位打包的降采样掩码（1 bit / cell）
 let maskW = 0;
 let maskH = 0;
+let maskCols = 0;
+let maskRows = 0;
+let maskCell = MASK_CELL || 4;
+let maskSource = '';
+// 预计算掩码解码缓存：charId -> 位打包字节
+const maskCache = new Map();
 // 不透明像素包围盒（用于头/身体分区）
 let bbox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
 let scale = 1;
@@ -65,14 +72,55 @@ function setChar(id) {
 
 function onSpriteLoad() {
   if (!cur) return;
-  buildMask();
+  applyMask();
   fitSprite();
   layout();
-  window.pet.log(`sprite loaded ${cur.id} ${cur.w}x${cur.h} mask=${mask ? maskW + 'x' + maskH : 'FAIL'} scale=${scale.toFixed(3)}`);
+  window.pet.log(
+    `sprite loaded ${cur.id} ${cur.w}x${cur.h} mask=${mask ? maskW + 'x' + maskH : 'FAIL'}(${maskSource}) scale=${scale.toFixed(3)}`
+  );
   // 画布被污染等异常情况下退化为整窗可交互
   if (!mask) setInteractive(true);
 }
 
+function decodeBase64(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// 优先用预计算掩码（masks.mjs），直径读位图；没有预计算的角色退回现场扫描
+function applyMask() {
+  const id = cur.id;
+  const meta = MASKS[id];
+  const nw = sprite.naturalWidth;
+  const nh = sprite.naturalHeight;
+  if (meta && nw && nh && meta.w === nw && meta.h === nh) {
+    let bits = maskCache.get(id);
+    if (!bits) {
+      bits = decodeBase64(meta.data);
+      maskCache.set(id, bits);
+    }
+    mask = bits;
+    maskW = meta.w;
+    maskH = meta.h;
+    maskCols = meta.cols;
+    maskRows = meta.rows;
+    maskCell = MASK_CELL || 4;
+    bbox = {
+      minX: meta.bbox[0],
+      minY: meta.bbox[1],
+      maxX: meta.bbox[2],
+      maxY: meta.bbox[3],
+    };
+    maskSource = 'precomputed';
+    return;
+  }
+  buildMask();
+  maskSource = 'dynamic';
+}
+
+// 回退：从图片 alpha 通道现场生成降采样掩码（自定义角色没有预计算掩码时走这里）
 function buildMask() {
   const w = sprite.naturalWidth;
   const h = sprite.naturalHeight;
@@ -84,26 +132,45 @@ function buildMask() {
     const ctx = cv.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(sprite, 0, 0, w, h);
     const data = ctx.getImageData(0, 0, w, h).data;
-    const m = new Uint8Array(w * h);
+    const cell = MASK_CELL || 4;
+    const cols = Math.ceil(w / cell);
+    const rows = Math.ceil(h / cell);
+    const bits = new Uint8Array(Math.ceil((cols * rows) / 8));
     let minX = w, minY = h, maxX = 0, maxY = 0;
-    for (let i = 0, p = 3; i < m.length; i++, p += 4) {
-      if (data[p] > ALPHA_THRESHOLD) {
-        m[i] = 1;
-        const x = i % w;
-        const y = (i / w) | 0;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+    for (let y = 0; y < h; y++) {
+      const rb = y * w;
+      const rc = ((y / cell) | 0) * cols;
+      for (let x = 0; x < w; x++) {
+        if (data[(rb + x) * 4 + 3] > ALPHA_THRESHOLD) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          const idx = rc + ((x / cell) | 0);
+          bits[idx >> 3] |= 1 << (idx & 7);
+        }
       }
     }
-    mask = m;
+    mask = bits;
     maskW = w;
     maskH = h;
+    maskCols = cols;
+    maskRows = rows;
+    maskCell = cell;
     bbox = { minX, minY, maxX, maxY };
   } catch {
     mask = null;
   }
+}
+
+// 自然像素坐标（可带小数）命中测试
+function maskHit(nx, ny) {
+  if (!mask) return false;
+  const cx = Math.floor(nx / maskCell);
+  const cy = Math.floor(ny / maskCell);
+  if (cx < 0 || cy < 0 || cx >= maskCols || cy >= maskRows) return false;
+  const idx = cy * maskCols + cx;
+  return (mask[idx >> 3] & (1 << (idx & 7))) !== 0;
 }
 
 // 把平板屏幕四角映射到 300x170 的文字层
@@ -130,13 +197,15 @@ function layout() {
 }
 
 // 按图片比例在窗口内做 contain 适配（底部对齐），绝不拉伸变形
+// 顶部预留 4px：呼吸动画会整体上移 3px，不少角色的呆毛/头饰贴顶，不留空会被窗口上沿裁掉
+const FIT_PAD_TOP = 4;
 function fitSprite() {
   if (!cur || !sprite.naturalWidth) return;
   const winW = window.innerWidth;
   const winH = window.innerHeight;
   const iw = sprite.naturalWidth;
   const ih = sprite.naturalHeight;
-  const k = Math.min(winW / iw, winH / ih);
+  const k = Math.min(winW / iw, (winH - FIT_PAD_TOP) / ih);
   const w = iw * k;
   const h = ih * k;
   sprite.style.width = w + 'px';
@@ -326,6 +395,7 @@ function poke(clientX, clientY) {
 
 // ---------- 待机动画 ----------
 function idleTick() {
+  if (document.hidden) return;
   const now = Date.now();
   // 摸鱼标记：空闲 3 分钟以上，随机冒出来一次（9 秒）
   if (
@@ -345,7 +415,38 @@ function idleTick() {
   nextIdleAt = now + 30000 + Math.random() * 30000; // 30~60 秒后下次
   playAnim('idle-sway', 1600);
 }
-setInterval(idleTick, 2000);
+
+// 待机/滚动定时器：窗口隐藏（老板键）时暂停，省 CPU
+let idleTimer = null;
+let pageVisible = true;
+function startIdleTimer() {
+  if (idleTimer || !pageVisible) return;
+  idleTimer = setInterval(idleTick, 2000);
+}
+function stopIdleTimer() {
+  if (idleTimer) {
+    clearInterval(idleTimer);
+    idleTimer = null;
+  }
+}
+function setPageVisible(visible) {
+  visible = !!visible;
+  if (visible === pageVisible) return;
+  pageVisible = visible;
+  if (!visible) {
+    stopIdleTimer();
+    if (rollRaf) {
+      cancelAnimationFrame(rollRaf);
+      rollRaf = null;
+    }
+  } else {
+    startIdleTimer();
+    if (lastStatsOk) rollTo(currentModeValue(lastStats));
+  }
+  window.pet.log('visibility -> ' + (visible ? 'visible' : 'hidden'));
+}
+document.addEventListener('visibilitychange', () => setPageVisible(!document.hidden));
+window.pet.onVisibility((v) => setPageVisible(v));
 
 // ---------- 命中测试（决定是否穿透） ----------
 function setInteractive(flag) {
@@ -360,13 +461,9 @@ function updateHitTest(e) {
   if (!mask || dragging) return;
   const r = sprite.getBoundingClientRect();
   if (!r.width || !r.height) return;
-  const nx = Math.floor(((e.clientX - r.left) / r.width) * maskW);
-  const ny = Math.floor(((e.clientY - r.top) / r.height) * maskH);
-  let over = false;
-  if (nx >= 0 && ny >= 0 && nx < maskW && ny < maskH) {
-    over = mask[ny * maskW + nx] === 1;
-  }
-  setInteractive(over);
+  const nx = ((e.clientX - r.left) / r.width) * maskW;
+  const ny = ((e.clientY - r.top) / r.height) * maskH;
+  setInteractive(maskHit(nx, ny));
 }
 
 window.addEventListener('mousemove', updateHitTest, { passive: true });
@@ -435,6 +532,7 @@ window.pet.onChar((id) => setChar(id));
   const [id, stats] = await Promise.all([window.pet.char(), window.pet.stats()]);
   setChar(id);
   scheduleModeTimer();
+  startIdleTimer();
   nextIdleAt = Date.now() + 15000;
   if (stats) onStats(stats);
 })();
