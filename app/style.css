@@ -1,0 +1,287 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+
+#stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  transform-origin: 50% 100%;
+}
+
+#sprite {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+/* 平板屏幕上的文字层：局部坐标 300x170，通过 matrix() 贴合平板的平行四边形 */
+#screen {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 300px;
+  height: 170px;
+  transform-origin: 0 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: #fff;
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  overflow: hidden;
+  will-change: transform;
+}
+
+#label {
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  line-height: 1.1;
+  color: rgba(255, 255, 255, 0.82);
+  white-space: nowrap;
+}
+
+#num {
+  font-size: 68px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  line-height: 1.12;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 10px rgba(255, 255, 255, 0.12);
+}
+
+#flash {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 48, 48, 0.62);
+  opacity: 0;
+  border-radius: 8px;
+}
+
+#flash.on {
+  animation: flash 0.36s ease-out;
+}
+
+@keyframes flash {
+  0% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+
+#stage.shake {
+  animation: shake 0.4s linear;
+}
+
+/* 待机呼吸：整体缓慢上下浮动 */
+#sprite {
+  animation: breathe 4.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes breathe {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+
+#stage.poke-squash {
+  animation: pokeSquash 0.55s cubic-bezier(0.3, 0.5, 0.3, 1);
+}
+
+@keyframes pokeSquash {
+  0% { transform: scale(1, 1); }
+  25% { transform: scale(1.08, 0.9) translateY(6px); }
+  55% { transform: scale(0.96, 1.06) translateY(-6px); }
+  80% { transform: scale(1.02, 0.98) translateY(1px); }
+  100% { transform: scale(1, 1); }
+}
+
+#stage.poke-wiggle {
+  animation: pokeWiggle 0.55s ease-in-out;
+  transform-origin: 50% 92%;
+}
+
+@keyframes pokeWiggle {
+  0% { transform: rotate(0deg); }
+  20% { transform: rotate(-4deg); }
+  40% { transform: rotate(3.5deg); }
+  60% { transform: rotate(-2.5deg); }
+  80% { transform: rotate(1.5deg); }
+  100% { transform: rotate(0deg); }
+}
+
+/* 待机小晃动（每隔 30~60 秒随机一次） */
+#stage.idle-sway {
+  animation: idleSway 1.6s ease-in-out;
+  transform-origin: 50% 92%;
+}
+
+@keyframes idleSway {
+  0%, 100% { transform: rotate(0deg); }
+  30% { transform: rotate(1.4deg); }
+  70% { transform: rotate(-1.2deg); }
+}
+
+/* 生气：红脸滤镜 + 剧烈抖动 */
+#angry {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 50% 45%, rgba(255, 64, 44, 0.4), rgba(255, 64, 44, 0.12) 70%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+#angry.on {
+  opacity: 1;
+}
+
+#stage.angry {
+  animation: angryShake 0.4s linear infinite;
+}
+
+@keyframes angryShake {
+  0% { transform: translate(0, 0) rotate(0deg); }
+  15% { transform: translate(-5px, 1px) rotate(-1.4deg); }
+  30% { transform: translate(4px, -2px) rotate(1.2deg); }
+  45% { transform: translate(-4px, 2px) rotate(-1deg); }
+  60% { transform: translate(4px, -1px) rotate(1deg); }
+  75% { transform: translate(-3px, 1px) rotate(-0.8deg); }
+  90% { transform: translate(2px, -1px) rotate(0.6deg); }
+  100% { transform: translate(0, 0) rotate(0deg); }
+}
+
+/* 超过今日额度：数字红色常亮 */
+#num.over {
+  color: #ff5545;
+  text-shadow: 0 0 12px rgba(255, 60, 40, 0.35);
+}
+
+@keyframes shake {
+  0% { transform: translate(0, 0) rotate(0deg); }
+  20% { transform: translate(-3px, 1px) rotate(-0.6deg); }
+  40% { transform: translate(2px, -2px) rotate(0.5deg); }
+  60% { transform: translate(-2px, 1px) rotate(-0.4deg); }
+  80% { transform: translate(1px, -1px) rotate(0.3deg); }
+  100% { transform: translate(0, 0) rotate(0deg); }
+}
+
+#hurt {
+  position: absolute;
+  left: 0;
+  top: 0;
+  opacity: 0;
+  font: 900 30px/1 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #ff3b30;
+  white-space: nowrap;
+  pointer-events: none;
+  will-change: transform, opacity;
+  text-shadow:
+    -2px -2px 0 #000,
+    2px -2px 0 #000,
+    -2px 2px 0 #000,
+    2px 2px 0 #000,
+    0 0 8px rgba(0, 0, 0, 0.65);
+}
+
+#hurt.run {
+  animation: floatUp 0.95s cubic-bezier(0.2, 0.7, 0.3, 1) forwards;
+}
+
+@keyframes floatUp {
+  0% { opacity: 0; transform: translateY(0) scale(0.5); }
+  12% { opacity: 1; transform: translateY(-8px) scale(1.18); }
+  100% { opacity: 0; transform: translateY(-74px) scale(1); }
+}
+
+/* ---------- 积分余额血条（平板屏幕底部） ---------- */
+/* 暂时隐藏（显示效果太小，待定方案）；数据刷新逻辑保留，去掉 display:none 即可恢复 */
+#bar {
+  display: none;
+  position: relative;
+  width: 236px;
+  height: 18px;
+  margin-top: 7px;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 9px;
+  overflow: hidden;
+  flex: none;
+}
+
+#bar-fill {
+  height: 100%;
+  width: 100%;
+  background: #3ecf72;
+  border-radius: 8px;
+  transition: width 0.6s ease, background 0.6s ease;
+}
+
+#bar-text {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---------- 状态标记（思考中 / 完成 / 摸鱼） ---------- */
+#mark {
+  position: absolute;
+  top: 10px;
+  right: 5px;
+  padding: 5px 11px;
+  border-radius: 14px;
+  font: 700 13px/1 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #fff;
+  background: rgba(24, 26, 32, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  opacity: 0;
+  transform: translateY(-6px) scale(0.9);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 5;
+}
+
+#mark.on {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+#mark.think {
+  animation: markPulse 1.3s ease-in-out infinite;
+}
+
+#mark.done {
+  background: rgba(46, 125, 50, 0.9);
+}
+
+#mark.fish {
+  background: rgba(58, 92, 165, 0.9);
+}
+
+@keyframes markPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}

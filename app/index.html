@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; img-src 'self' file: data:; media-src 'self' file:; style-src 'self' 'unsafe-inline'">
+  <title>WorkBuddy Pet</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="stage">
+    <img id="sprite" alt="" draggable="false">
+    <div id="angry"></div>
+    <div id="screen">
+      <div id="flash"></div>
+      <div id="label">今日消耗</div>
+      <div id="num">--</div>
+      <div id="bar">
+        <div id="bar-fill"></div>
+        <div id="bar-text"></div>
+      </div>
+    </div>
+    <div id="hurt"></div>
+    <div id="mark"></div>
+  </div>
+  <script type="module" src="renderer.mjs"></script>
+</body>
+</html>

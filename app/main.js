@@ -1,0 +1,671 @@
+// WorkBuddy 桌宠（本地积分版）
+// - 无边框透明置顶小窗，默认停靠桌面左下角
+// - 数据只读 ~/.workbuddy/workbuddy.db，不联网、不需要凭证
+// - 逐像素命中测试：角色轮廓内可交互（拖动/右键），其余区域点击穿透
+import { app, BrowserWindow, Menu, ipcMain, screen } from 'electron';
+import path from 'node:path';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
+import { readStats } from './stats.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LOG_FILE = path.join(__dirname, 'wb-pet.log');
+const POLL_MS = 1500;
+
+// 用户数据目录（固定路径，不受产品名影响）
+app.setPath('userData', path.join(app.getPath('appData'), 'wb-pet'));
+const CONFIG_FILE = path.join(app.getPath('userData'), 'config.json');
+const EXIT_FLAG = path.join(app.getPath('userData'), 'exit.flag');
+
+// sound 字段已废弃（音效整体移除）；positions=按显示器记忆位置
+// todayLimit（今日额度提醒）已移除；autoChar=每 30 分钟随机换角色
+const AUTO_CHAR_MS = 30 * 60 * 1000;
+
+const DEFAULTS = {
+  char: 'dsh',
+  alwaysOnTop: true,
+  x: null,
+  y: null,
+  scale: 0.7,
+  positions: {},
+  autoChar: true,
+  balance: 2000, // 剩余余额（可手动设置，之后的消耗自动扣减）
+  usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
+};
+
+function log(...args) {
+  const line = `[${new Date().toISOString()}] ${args.join(' ')}`;
+  try {
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch {
+    /* ignore */
+  }
+}
+
+function trimLog() {
+  try {
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 300 * 1024) {
+      fs.writeFileSync(LOG_FILE, '');
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadState() {
+  try {
+    const j = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    return { ...DEFAULTS, ...j };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+
+let state = loadState();
+function saveState() {
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(state, null, 2));
+  } catch (e) {
+    log('saveState fail', e.message);
+  }
+}
+
+let win = null;
+let lastStats = null;
+let ignoring = null; // 当前主进程的 ignoreMouseEvents 状态
+let dragTimer = null;
+let dragOffset = { dx: 0, dy: 0 };
+let pollTimer = null;
+let autoCharTimer = null;
+
+// ---------- 位置 ----------
+function petH() {
+  return Math.round(PET_HEIGHT * (state.scale || 0.7));
+}
+
+function winWidth(char) {
+  return Math.round((petH() * char.w) / char.h);
+}
+
+function dockPos(char) {
+  const wa = screen.getPrimaryDisplay().workArea;
+  const w = winWidth(char);
+  const h = petH();
+  return { x: wa.x, y: wa.y + wa.height - h, w, h };
+}
+
+// 位置记忆 key：显示器工作区尺寸 + 缩放比
+function dispKey(disp) {
+  const b = disp.workArea;
+  return `${b.width}x${b.height}@${disp.scaleFactor || 1}`;
+}
+
+// 当前显示器 remembered 的位置；兼容旧版全局 state.x/y（读取一次后由 savePos 迁移）
+function savedPosFor(disp) {
+  const k = dispKey(disp);
+  const p = state.positions && state.positions[k];
+  if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+  if (state.x != null && state.y != null) return { x: state.x, y: state.y };
+  return null;
+}
+
+function savePos(x, y) {
+  state.positions = state.positions || {};
+  const disp = screen.getDisplayMatching({
+    x,
+    y,
+    width: winWidth(getChar(state.char)),
+    height: petH(),
+  });
+  state.positions[dispKey(disp)] = { x, y };
+  state.x = null;
+  state.y = null;
+  saveState();
+}
+
+function resolvePos(char) {
+  const d = dockPos(char);
+  const p = savedPosFor(screen.getPrimaryDisplay());
+  if (!p) return d;
+  // 在某个显示器范围内则夹取到该工作区，否则回到左下角
+  for (const disp of screen.getAllDisplays()) {
+    const b = disp.workArea;
+    if (p.x + 60 > b.x && p.x < b.x + b.width - 60 && p.y + 60 > b.y && p.y < b.y + b.height - 60) {
+      const cx = Math.min(Math.max(p.x, b.x), b.x + b.width - d.w);
+      const cy = Math.min(Math.max(p.y, b.y), b.y + b.height - d.h);
+      return { x: cx, y: cy, w: d.w, h: d.h };
+    }
+  }
+  return d;
+}
+
+// ---------- 统计 ----------
+function pollStats() {
+  try {
+    lastStats = readStats();
+    if (lastStats && lastStats.ok) {
+      const used = Number(lastStats.total && lastStats.total.credit) || 0;
+      // 首次运行：记下当前累计消耗做基线，余额从默认值开始
+      if (state.usedBase == null) {
+        state.usedBase = used;
+        saveState();
+      } else {
+        // 之后有新消耗就从余额里扣
+        const delta = used - state.usedBase;
+        if (delta > 0) {
+          state.balance = Math.round(((Number(state.balance) || 0) - delta) * 100) / 100;
+          state.usedBase = used;
+          saveState();
+          log('balance deduct', -delta, '->', state.balance);
+        }
+      }
+      lastStats.balance = Number(state.balance) || 0;
+    }
+  } catch (e) {
+    lastStats = { ok: false, error: String((e && e.message) || e) };
+  }
+  return lastStats;
+}
+
+function pushStats() {
+  const s = pollStats();
+  if (win && !win.isDestroyed()) win.webContents.send('stats', s);
+  return s;
+}
+
+const fmt2 = (n) => Number(n || 0).toFixed(2);
+
+// 每 30 分钟随机换一个角色（避开当前角色；手动选角色会自动关闭该开关）
+function startAutoChar() {
+  if (autoCharTimer) clearInterval(autoCharTimer);
+  autoCharTimer = setInterval(() => {
+    if (!state.autoChar) return;
+    const others = CHARS.filter((c) => c.id !== state.char);
+    if (!others.length) return;
+    const pick = others[Math.floor(Math.random() * others.length)];
+    log('auto char random ->', pick.id);
+    setChar(pick.id);
+  }, AUTO_CHAR_MS);
+}
+
+// ---------- 窗口 ----------
+function createWindow() {
+  const char = getChar(state.char);
+  const pos = resolvePos(char);
+
+  win = new BrowserWindow({
+    width: pos.w,
+    height: pos.h,
+    x: pos.x,
+    y: pos.y,
+    transparent: true,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: !!state.alwaysOnTop,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    show: false,
+    title: 'WorkBuddy Pet',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: false, // 本地文件读取画布像素做轮廓命中测试（页面不加载任何远端内容）
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+
+  win.setMenu(null);
+  win.setAlwaysOnTop(!!state.alwaysOnTop);
+  setIgnore(true);
+  win.loadFile(path.join(__dirname, 'index.html'));
+
+  win.once('ready-to-show', () => {
+    if (win && !win.isDestroyed()) win.show();
+    if (win && !win.isDestroyed()) {
+      const b = win.getBounds();
+      const wa = screen.getPrimaryDisplay().workArea;
+      log('shown bounds', JSON.stringify(b), 'workArea', JSON.stringify(wa), 'char', state.char);
+    }
+  });
+
+  win.webContents.on('context-menu', () => {
+    showMenu();
+  });
+
+  win.webContents.on('render-process-gone', (_e, d) => {
+    log('render-process-gone', JSON.stringify(d));
+    if (d && d.reason !== 'clean-exit' && win && !win.isDestroyed()) {
+      log('reload after renderer gone');
+      setTimeout(() => {
+        if (win && !win.isDestroyed()) win.reload();
+      }, 800);
+    }
+  });
+
+  win.on('closed', () => {
+    win = null;
+  });
+
+  maybeSnapshot();
+}
+
+function setIgnore(flag) {
+  if (!win || win.isDestroyed()) return;
+  if (flag === ignoring) return;
+  ignoring = flag;
+  if (flag) win.setIgnoreMouseEvents(true, { forward: true });
+  else win.setIgnoreMouseEvents(false);
+}
+
+function applyTop() {
+  if (win && !win.isDestroyed()) win.setAlwaysOnTop(!!state.alwaysOnTop);
+}
+
+function setChar(id) {
+  const next = getChar(id);
+  if (next.id === state.char) return;
+  const prevH = petH();
+  const [ox, oy] = win.getPosition();
+
+  state.char = next.id;
+
+  const nw = winWidth(next);
+  const nh = petH();
+  let nx, ny;
+  if (!savedPosFor(screen.getPrimaryDisplay())) {
+    const d = dockPos(next);
+    nx = d.x;
+    ny = d.y;
+  } else {
+    // 保持左下角不动
+    nx = ox;
+    ny = oy + prevH - nh;
+    savePos(nx, ny);
+  }
+  saveState();
+
+  win.setBounds({ x: nx, y: ny, width: nw, height: nh });
+  win.webContents.send('char', next.id);
+  log('char ->', next.id, JSON.stringify({ nx, ny, nw, nh }));
+}
+
+// ---------- 大小 ----------
+const SIZES = [
+  { id: 0.55, name: '小' },
+  { id: 0.7, name: '中（默认）' },
+  { id: 0.85, name: '大' },
+  { id: 1.0, name: '特大' },
+];
+
+function applyScale(s) {
+  const v = Math.min(1.2, Math.max(0.4, Number(s) || 0.7));
+  if (Math.abs(v - (state.scale || 0.7)) < 0.01) return;
+  const char = getChar(state.char);
+  const prevH = petH();
+  const [ox, oy] = win.getPosition();
+  state.scale = v;
+  const nw = winWidth(char);
+  const nh = petH();
+  let nx, ny;
+  if (!savedPosFor(screen.getPrimaryDisplay())) {
+    const d = dockPos(char);
+    nx = d.x;
+    ny = d.y;
+  } else {
+    nx = ox;
+    ny = oy + prevH - nh; // 左下角锚定
+    savePos(nx, ny);
+  }
+  saveState();
+  win.setBounds({ x: nx, y: ny, width: nw, height: nh });
+  log('scale ->', v, JSON.stringify({ nx, ny, nw, nh }));
+}
+
+// ---------- 剩余余额设置小窗 ----------
+let quotaWin = null;
+function promptBalance() {
+  if (quotaWin && !quotaWin.isDestroyed()) {
+    quotaWin.focus();
+    return;
+  }
+  quotaWin = new BrowserWindow({
+    width: 360,
+    height: 160,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    autoHideMenuBar: true,
+    alwaysOnTop: true,
+    center: true,
+    title: '设置积分余额',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  quotaWin.setMenu(null);
+  quotaWin.loadFile(path.join(__dirname, 'quota-input.html'));
+  quotaWin.webContents.once('did-finish-load', () => {
+    if (quotaWin && !quotaWin.isDestroyed()) {
+      quotaWin.focus();
+      quotaWin.webContents.send('balance', state.balance || 2000);
+      log('quota win opened');
+    }
+  });
+  quotaWin.on('closed', () => {
+    quotaWin = null;
+  });
+}
+
+// 设置余额：同时把消耗基线对齐到当前累计值，只扣之后的新消耗
+function setBalance(n) {
+  state.balance = Math.round(Number(n) * 100) / 100;
+  if (lastStats && lastStats.ok) state.usedBase = Number(lastStats.total && lastStats.total.credit) || 0;
+  saveState();
+  pushStats();
+  log('balance set ->', state.balance, 'base', state.usedBase);
+}
+
+function showMenu() {
+  const s = lastStats;
+  const info =
+    s && s.ok
+      ? `今日 ${fmt2(s.today.credit)}（${s.today.reqs} 次）｜7 天 ${fmt2(s.week.credit)}｜上下文 ${s.context.pct}%`
+      : `本地数据读取失败：${(s && s.error) || '未知'}`;
+
+  // 今日消耗构成 / 近 7 天分布（只读展示行）
+  const dataRows = [];
+  if (s && s.ok) {
+    const models = Object.entries(s.byModelToday || {}).sort((a, b) => b[1].credit - a[1].credit).slice(0, 5);
+    if (models.length) {
+      dataRows.push({ label: '今日构成：', enabled: false });
+      for (const [m, v] of models) {
+        dataRows.push({ label: `  ${m} · ${v.reqs} 次 / ${fmt2(v.credit)} 分`, enabled: false });
+      }
+    }
+    if (Array.isArray(s.weekDays) && s.weekDays.length) {
+      dataRows.push({ label: '近 7 天：', enabled: false });
+      const max = Math.max(...s.weekDays.map((d) => d.credit), 1);
+      for (const d of s.weekDays) {
+        const n = Math.round((d.credit / max) * 8);
+        dataRows.push({
+          label: `  ${d.day} ${'▇'.repeat(n)}${'·'.repeat(8 - n)} ${fmt2(d.credit)}`,
+          enabled: false,
+        });
+      }
+    }
+  }
+
+  const template = [
+    { label: info, enabled: false },
+    ...dataRows,
+    { type: 'separator' },
+    {
+      label: '角色',
+      submenu: CHARS.map((c) => ({
+        label: c.name,
+        type: 'radio',
+        checked: c.id === state.char,
+        click: () => {
+          // 手动选角色时关掉随机轮换，避免半小时后被换掉
+          if (state.autoChar) {
+            state.autoChar = false;
+            saveState();
+          }
+          setChar(c.id);
+        },
+      })),
+    },
+    {
+      label: '每 30 分钟随机换角色',
+      type: 'checkbox',
+      checked: !!state.autoChar,
+      click: (item) => {
+        state.autoChar = item.checked;
+        saveState();
+      },
+    },
+    {
+      label: '大小',
+      submenu: SIZES.map((s) => ({
+        label: s.name,
+        type: 'radio',
+        checked: Math.abs((state.scale || 0.7) - s.id) < 0.01,
+        click: () => applyScale(s.id),
+      })),
+    },
+    { type: 'separator' },
+    {
+      label: '积分余额',
+      submenu: [
+        ...[2000, 4000, 6000, 8000, 10000].map((v) => ({
+          label: `${v} 分`,
+          type: 'radio',
+          checked: (state.balance || 2000) === v,
+          click: () => setBalance(v),
+        })),
+        { label: '自定义…', click: () => promptBalance() },
+      ],
+    },
+    {
+      label: '置顶显示',
+      type: 'checkbox',
+      checked: !!state.alwaysOnTop,
+      click: (item) => {
+        state.alwaysOnTop = item.checked;
+        applyTop();
+        saveState();
+      },
+    },
+    {
+      label: '回到左下角',
+      click: () => {
+        state.positions = {};
+        state.x = null;
+        state.y = null;
+        saveState();
+        const char = getChar(state.char);
+        const d = dockPos(char);
+        if (win && !win.isDestroyed()) win.setBounds({ x: d.x, y: d.y, width: d.w, height: d.h });
+      },
+    },
+    { label: '立即刷新', click: () => pushStats() },
+    { type: 'separator' },
+    {
+      label: '退出桌宠',
+      click: () => app.quit(),
+    },
+  ];
+
+  Menu.buildFromTemplate(template).popup({ window: win });
+}
+
+// ---------- 自检快照（仅测试用） ----------
+function maybeSnapshot() {
+  const snap = process.env.WBPET_SNAPSHOT;
+  if (!snap) return;
+  const delay = Number(process.env.WBPET_SNAPSHOT_DELAY || 3500);
+  win.webContents.once('did-finish-load', () => {
+    setTimeout(async () => {
+      try {
+        const img = await win.webContents.capturePage();
+        fs.writeFileSync(snap, img.toPNG());
+        log('snapshot saved', snap);
+      } catch (e) {
+        log('snapshot fail', e.message);
+      }
+      app.exit(0);
+    }, delay);
+  });
+}
+
+// ---------- IPC ----------
+ipcMain.handle('pet:stats', () => lastStats || pollStats());
+ipcMain.handle('pet:char', () => process.env.WBPET_CHAR || state.char);
+
+ipcMain.on('pet:set-ignore', (_e, flag) => {
+  setIgnore(!!flag);
+});
+
+ipcMain.on('pet:set-balance', (_e, v) => {
+  const n = Math.round(Number(v) * 100) / 100;
+  if (n > 0) setBalance(n);
+  if (quotaWin && !quotaWin.isDestroyed()) quotaWin.close();
+});
+
+ipcMain.on('pet:log', (_e, msg) => {
+  log('renderer:', msg);
+});
+
+ipcMain.on('pet:drag-start', () => {
+  if (!win || win.isDestroyed() || dragTimer) return;
+  const char = getChar(state.char);
+  const fixedW = winWidth(char);
+  const fixedH = petH();
+  const cur = screen.getCursorScreenPoint();
+  const [wx, wy] = win.getPosition();
+  dragOffset = { dx: wx - cur.x, dy: wy - cur.y };
+  dragTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) return;
+    const p = screen.getCursorScreenPoint();
+    // 用 setBounds 固定宽高，防止拖动过程中系统改变窗口尺寸导致比例失真
+    win.setBounds({ x: p.x + dragOffset.dx, y: p.y + dragOffset.dy, width: fixedW, height: fixedH });
+  }, 16);
+});
+
+ipcMain.on('pet:drag-end', () => {
+  if (dragTimer) {
+    clearInterval(dragTimer);
+    dragTimer = null;
+  }
+  if (win && !win.isDestroyed()) {
+    // 拖动结束：按当前角色重新套用正确尺寸，纠正可能的比例失真
+    const char = getChar(state.char);
+    const [x, y] = win.getPosition();
+    const w = winWidth(char);
+    const h = petH();
+    win.setBounds({ x, y, width: w, height: h });
+    savePos(x, y);
+  }
+});
+
+// 左键短按 = 戳一戳，渲染层本地处理（动画+音效），不弹菜单
+
+// ---------- 启动 ----------
+const gotLock = app.requestSingleInstanceLock();
+
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    // 已有实例：不重复开第二只
+    log('second-instance ignored');
+  });
+
+  app.on('child-process-gone', (_e, d) => {
+    log('child-process-gone', JSON.stringify(d));
+  });
+
+  // ---------- 看门狗：主进程异常退出时自动拉起；正常退出时看门狗自行退出 ----------
+function startWatchdog() {
+  try {
+    // 清掉上次正常退出留下的标记，避免新看门狗误判
+    try {
+      fs.unlinkSync(EXIT_FLAG);
+    } catch {
+      /* 不存在也正常 */
+    }
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', WBPET_PID: String(process.pid), WBPET_DIR: __dirname };
+    const child = spawn(process.execPath, [path.join(__dirname, 'watchdog.mjs')], {
+      detached: true,
+      stdio: 'ignore',
+      env,
+      windowsHide: true,
+    });
+    child.unref();
+    log('watchdog spawned pid', child.pid);
+  } catch (e) {
+    log('watchdog spawn fail', (e && e.message) || e);
+  }
+}
+
+app.whenReady().then(() => {
+    trimLog();
+    log('app ready; electron', process.versions.electron, 'node', process.versions.node);
+    createWindow();
+    pollTimer = setInterval(pushStats, POLL_MS);
+    pollStats();
+    startWatchdog();
+    startAutoChar();
+
+    // 测试钩子：WBPET_QUOTA_WIN=1 时自动弹出余额设置窗（自检用）；
+    // 配合 WBPET_QUOTA_TESTVAL=数值 可自动填值保存，验证完整保存链路
+    if (process.env.WBPET_QUOTA_WIN) {
+      const tv = Number(process.env.WBPET_QUOTA_TESTVAL) || 0;
+      setTimeout(() => {
+        promptBalance();
+        if (tv > 0) {
+          setTimeout(() => {
+            if (quotaWin && !quotaWin.isDestroyed()) {
+              quotaWin.webContents
+                .executeJavaScript(
+                  `document.getElementById('q').value='${tv}';document.getElementById('ok').click();`
+                )
+                .catch(() => {});
+            }
+          }, 2000);
+        }
+      }, 1500);
+    }
+
+    // 屏幕变化时：停靠状态回到左下角；有记忆位置则保留位置、纠正尺寸
+    const redock = () => {
+      if (!win || win.isDestroyed()) return;
+      const char = getChar(state.char);
+      if (!savedPosFor(screen.getPrimaryDisplay())) {
+        const d = dockPos(char);
+        win.setBounds({ x: d.x, y: d.y, width: d.w, height: d.h });
+      } else {
+        const [x, y] = win.getPosition();
+        win.setBounds({ x, y, width: winWidth(char), height: petH() });
+      }
+    };
+    screen.on('display-metrics-changed', redock);
+    screen.on('display-added', redock);
+    screen.on('display-removed', redock);
+  });
+
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+
+  app.on('before-quit', () => {
+    if (pollTimer) clearInterval(pollTimer);
+    if (dragTimer) clearInterval(dragTimer);
+    if (autoCharTimer) clearInterval(autoCharTimer);
+    // 正常退出标记：看门狗看到后不再拉起并自行退出
+    try {
+      fs.writeFileSync(EXIT_FLAG, String(Date.now()));
+    } catch {
+      /* ignore */
+    }
+    log('quit');
+  });
+
+  process.on('uncaughtException', (e) => {
+    log('uncaughtException', (e && e.stack) || String(e));
+  });
+  process.on('unhandledRejection', (e) => {
+    log('unhandledRejection', (e && e.stack) || String(e));
+  });
+}

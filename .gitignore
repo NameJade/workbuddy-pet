@@ -1,0 +1,3 @@
+runtime/
+app/*.log
+app/*.flag
