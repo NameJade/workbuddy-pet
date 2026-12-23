@@ -67,12 +67,15 @@ electron ./app
 
 ## 联机大厅（v1.2.0+，局域网）
 
-- 入口：右键菜单「创建大厅 / 用大厅码加入」；首次使用弹昵称窗（存 `config.nick`）
-- 架构（`app/lobby.mjs`，纯 Node 内置模块）：房主 TCP 随机端口监听 + UDP 39324 **被动应答**探测（guest 随机源端口广播 `discover`，房主单播回 `found`——多 guest 不抢端口）；6 位大厅码（去混淆字母表）
-- 协议：JSON 行（`\n` 分隔）。c→h: `join/ping/leave`；h→c: `welcome/roster/pong/deny/bye`
+- 入口：右键菜单「创建大厅 / 用大厅码加入 / 扫描附近的大厅」；首次使用弹昵称窗（存 `config.nick`）
+- 架构（`app/lobby.mjs`，纯 Node 内置模块）：房主 TCP 随机端口监听 + UDP 39324 **被动应答**探测（guest 随机源端口广播 `discover`，`code` 可为 `*` 扫描模式，房主单播回 `found`——多 guest 不抢端口）；6 位大厅码（去混淆字母表）
+- 协议：JSON 行（`\n` 分隔）。c→h: `join/ping/leave/chat`；h→c: `welcome/roster/pong/deny/bye/chat`
 - 心跳：guest 每 5s ping，房主回 pong（**必须回**，否则 guest 12s 误判房主死亡）；房主 10s 无消息踢人；人数上限 8，昵称查重（重复 join 幂等）
+- 互动（v1.3.0+）：`chat{kind: emoji|text}`——房主收到成员消息后**转发给除发送者外**的所有人（发送者由本地回调显示，避免重复）；主进程 2s 频控；文字 ≤60 字、表情 ≤16 字符
+- 气泡展示：窗口顶部加高 `BUBBLE_AREA=120`（`config.layoutVer=2`，旧位置记忆自动作废清空）；立绘保持底部对齐（`ny = oy + prevH - nh` 用立绘高差，气泡区恒定不参与）；renderer 收 `lobby-chat` IPC 显示名牌气泡 4s
 - 解散：房主 stop 给全员发 `bye`；guest 收 bye/断开回 idle；退出桌宠时 before-quit 自动清理
 - 菜单实时性：roster 推送更新内存，右键打开菜单即最新快照（菜单打开期间不重绘）
+- 测试钩子：`WBPET_LOBBY_CHAT=<文字>`（9s 自动发文字）、`WBPET_LOBBY_EMOJI=<表情>`（12s 自动发）、`WBPET_LOBBY_SCAN=1`（8s 自动扫描）——配 `WBPET_SNAPSHOT` 可截图看气泡渲染
 
 ## 运行时行为速查
 
