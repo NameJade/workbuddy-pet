@@ -285,3 +285,61 @@ html, body {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }
 }
+
+/* ---------- 联机互动气泡（表情/文字 + 发送者名牌） ---------- */
+#bubble {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  /* 基准 translate(-50%,-100%)：气泡底边贴住立绘顶；弹出时轻微放大回落 */
+  transform: translate(-50%, -110%) scale(0.85);
+  opacity: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+  z-index: 8;
+}
+
+#bubble.on {
+  opacity: 1;
+  transform: translate(-50%, -100%) scale(1);
+}
+
+#bubble-name {
+  padding: 3px 10px;
+  border-radius: 10px;
+  font: 700 12px/1 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #fff;
+  background: rgba(24, 26, 32, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#bubble-content {
+  max-width: 230px;
+  padding: 7px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #1c1d22;
+  font: 600 14px/1.45 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+  word-break: break-all;
+  text-align: center;
+}
+
+#bubble.emoji #bubble-content {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  font-size: 34px;
+  line-height: 1.15;
+  padding: 2px 4px;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.3));
+}

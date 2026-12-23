@@ -15,21 +15,25 @@
 //
 // 协议（每条一行 JSON + '\n'，仅房主接受连接）：
 //   c→h: {"t":"join","nick":..} / {"t":"ping"} / {"t":"leave"}
-//        （UDP 探测：c 广播 {"t":"discover","code":..}，h 单播回 {"t":"found",...}）
+//        （UDP 探测：c 广播 {"t":"discover","code":..}，code 可为 "*" 扫描全部大厅，h 单播回 {"t":"found",...}）
 //   h→c: {"t":"welcome","id":..,"code":..,"players":[..]} / {"t":"roster","players":[..]}
 //        {"t":"pong"} / {"t":"deny","msg":..} / {"t":"bye","msg":..}
+//        {"t":"chat","id":..,"nick":..,"kind":"emoji"|"text","data":..}  ← 房主转发给除发送者外的所有人
 import net from 'node:net';
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
 
-const UDP_PORT = 39324; // 广播目标端口（host 发送用随机源端口；guest 用 reuseAddr 监听）
+const UDP_PORT = 39324; // 发现应答端口（host 监听；guest 随机源端口探测）
 const PING_MS = 5000;
 const KICK_MS = 10000; // host：超过该时长无消息 → 踢
 const DEAD_MS = 12000; // guest：超过该时长无 host 消息 → 判解散
 const FIND_MS = 6000; // guest：UDP 找大厅超时
+const SCAN_MS = 2000; // 扫描附近大厅的收集窗口
 const CONNECT_MS = 4000;
 const MAX_PLAYERS = 8; // 含房主
 const NICK_MAX = 20;
+const TEXT_MAX = 60; // 文字消息上限
+const EMOJI_MAX = 16; // 表情字符上限（emoji 可能占多个 UTF-16 码元）
 
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // 去掉易混淆的 I L O 0 1
 
@@ -45,12 +49,21 @@ function cleanNick(n) {
 }
 
 // ---------- 房主 ----------
-export function createLobby({ nick, onUpdate }) {
+export function createLobby({ nick, onUpdate, onChat }) {
   const code = genCode();
   let udp = null;
   let server = null;
   let kickTimer = null;
   let closed = false;
+
+  const chatEmit = (msg) => {
+    if (closed || typeof onChat !== 'function') return;
+    try {
+      onChat(msg);
+    } catch {
+      /* ignore */
+    }
+  };
   let udpPort = 0;
 
   // id -> {id, nick, host, since, socket, lastSeen}
@@ -77,6 +90,15 @@ export function createLobby({ nick, onUpdate }) {
     for (const p of players.values()) {
       if (p.socket) sendLine(p.socket, { t: 'roster', players: roster() });
     }
+  }
+
+  // 房主发出的互动消息：本机显示 + 广播给所有成员
+  function hostSendChat(kind, data) {
+    const msg = { t: 'chat', id: 'host', nick: players.get('host').nick, kind, data };
+    for (const p of players.values()) {
+      if (p.socket) sendLine(p.socket, msg);
+    }
+    chatEmit(msg);
   }
 
   function removePlayer(id, reason) {
@@ -149,6 +171,23 @@ export function createLobby({ nick, onUpdate }) {
             } else if (m.t === 'ping') {
               // 回 pong：加入者靠收到的任何消息刷新"房主存活"判定
               sendLine(sock, { t: 'pong' });
+            } else if (m.t === 'chat' && joined) {
+              // 成员发言：房主本机显示 + 转发给除发送者外的所有人
+              const p = players.get(joined);
+              if (p) {
+                const kind = m.kind === 'emoji' ? 'emoji' : 'text';
+                const data =
+                  kind === 'emoji'
+                    ? String(m.data || '').slice(0, EMOJI_MAX)
+                    : cleanNick(m.data).slice(0, TEXT_MAX);
+                if (data) {
+                  const msg = { t: 'chat', id: joined, nick: p.nick, kind, data };
+                  for (const q of players.values()) {
+                    if (q.socket && q.id !== joined) sendLine(q.socket, msg);
+                  }
+                  chatEmit(msg);
+                }
+              }
             } else if (m.t === 'leave') {
               if (joined) removePlayer(joined, 'leave');
               try {
@@ -188,7 +227,7 @@ export function createLobby({ nick, onUpdate }) {
       } catch {
         return;
       }
-      if (m && m.t === 'discover' && m.code === code) {
+      if (m && m.t === 'discover' && (m.code === code || m.code === '*')) {
         const reply = Buffer.from(
           JSON.stringify({ t: 'found', code, port, nick: cleanNick(nick), count: players.size })
         );
@@ -223,6 +262,7 @@ export function createLobby({ nick, onUpdate }) {
   return {
     role: 'host',
     code,
+    sendChat: hostSendChat,
     stop() {
     if (closed) return;
     closed = true;
@@ -255,7 +295,7 @@ export function createLobby({ nick, onUpdate }) {
 }
 
 // ---------- 加入者 ----------
-export function joinLobby({ code, nick, onUpdate }) {
+export function joinLobby({ code, nick, onUpdate, onChat }) {
   code = String(code || '').trim().toUpperCase();
   let udp = null;
   let sock = null;
@@ -267,6 +307,15 @@ export function joinLobby({ code, nick, onUpdate }) {
   let myId = null;
   let lastRoster = [];
   let lastMsgAt = Date.now();
+
+  const chatEmit = (msg) => {
+    if (closed || typeof onChat !== 'function') return;
+    try {
+      onChat(msg);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const emit = (patch) => {
     if (closed) return;
@@ -329,6 +378,9 @@ export function joinLobby({ code, nick, onUpdate }) {
         } else if (m.t === 'roster') {
           lastRoster = Array.isArray(m.players) ? m.players : [];
           emit();
+        } else if (m.t === 'chat') {
+          // 房主转发的互动消息（已排除发送者回环）
+          chatEmit({ id: m.id, nick: m.nick, kind: m.kind === 'emoji' ? 'emoji' : 'text', data: m.data });
         } else if (m.t === 'deny') {
           fail(m.msg || '加入被拒绝');
           return;
@@ -418,7 +470,18 @@ export function joinLobby({ code, nick, onUpdate }) {
     if (!sock && !closed) fail(`未找到大厅 ${code}（确认房主已创建大厅、且双方在同一网络）`);
   }, FIND_MS);
 
-  return { role: 'guest', code, stop: stopInternal };
+  // 成员发出的互动消息：本机显示 + 发给房主（由房主转发他人）
+  function guestSendChat(kind, data) {
+    if (!sock || closed) return;
+    try {
+      sock.write(JSON.stringify({ t: 'chat', kind, data }) + '\n');
+      chatEmit({ id: myId, nick: cleanNick(nick) || '玩家', kind, data });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { role: 'guest', code, sendChat: guestSendChat, stop: stopInternal };
 }
 
 // ---------- 公共 ----------
@@ -449,6 +512,76 @@ export function guestJoin(opts) {
 
 export function lobbyActive() {
   return active;
+}
+
+// 发送互动消息（表情/文字）到当前大厅；未在大厅时返回 false
+export function sendLobbyChat(kind, data) {
+  if (!active || typeof active.sendChat !== 'function') return false;
+  active.sendChat(kind, data);
+  return true;
+}
+
+// 扫描附近（同一局域网）已创建的大厅：广播通配 discover，收集 2s 内的应答。
+// 返回 [{code, nick, count, host}]；不加入任何大厅，不影响当前状态。
+export function scanLobbies() {
+  return new Promise((resolve) => {
+    const found = new Map();
+    const udp = dgram.createSocket('udp4');
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try {
+        udp.close();
+      } catch {
+        /* ignore */
+      }
+      resolve([...found.values()]);
+    };
+    udp.on('error', () => finish());
+    udp.on('message', (buf, rinfo) => {
+      let m;
+      try {
+        m = JSON.parse(buf.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (m && m.t === 'found' && m.code) {
+        found.set(m.code + '@' + rinfo.address, {
+          code: m.code,
+          nick: String(m.nick || '房主').slice(0, NICK_MAX),
+          count: Number(m.count) || 1,
+          host: rinfo.address,
+        });
+      }
+    });
+    udp.bind(() => {
+      try {
+        udp.setBroadcast(true);
+      } catch {
+        /* ignore */
+      }
+      const probe = Buffer.from(JSON.stringify({ t: 'discover', code: '*' }));
+      let n = 0;
+      const iv = setInterval(() => {
+        if (done) {
+          clearInterval(iv);
+          return;
+        }
+        try {
+          udp.send(probe, UDP_PORT, '255.255.255.255');
+        } catch {
+          /* ignore */
+        }
+        if (++n >= 3) {
+          clearInterval(iv);
+          setTimeout(finish, SCAN_MS);
+        }
+      }, 600);
+    });
+    // 兜底：bind 失败或事件不触发时也要结束
+    setTimeout(finish, FIND_MS);
+  });
 }
 
 // 独立测试/隔离运行时的本地日志兜底（main.js 未注入时）

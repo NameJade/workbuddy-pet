@@ -11,6 +11,9 @@ const flashEl = $('flash');
 const hurtEl = $('hurt');
 const angryEl = $('angry');
 const markEl = $('mark');
+const bubbleEl = $('bubble');
+const bubbleNameEl = $('bubble-name');
+const bubbleContentEl = $('bubble-content');
 
 const SCREEN_W = 300;
 const SCREEN_H = 170;
@@ -517,6 +520,31 @@ function endDrag(e) {
 
 stage.addEventListener('pointerup', endDrag);
 stage.addEventListener('pointercancel', endDrag);
+
+// ---------- 联机互动气泡（表情 / 文字 + 发送者名牌） ----------
+let bubbleHideTimer = null;
+
+function showBubble(nick, isHost, kind, data) {
+  bubbleNameEl.textContent = (isHost ? '👑 ' : '') + String(nick || '玩家');
+  bubbleContentEl.textContent = String(data || '');
+  bubbleEl.classList.toggle('emoji', kind === 'emoji');
+  // 位置：立绘不透明包围盒顶部上方，水平居中于立绘
+  const r = sprite.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const top = Math.max(2, r.top - 6);
+  bubbleEl.style.left = Math.round(cx) + 'px';
+  bubbleEl.style.top = Math.round(top) + 'px';
+  bubbleEl.classList.remove('on');
+  void bubbleEl.offsetWidth;
+  bubbleEl.classList.add('on');
+  if (bubbleHideTimer) clearTimeout(bubbleHideTimer);
+  bubbleHideTimer = setTimeout(() => bubbleEl.classList.remove('on'), 4000);
+  window.pet.log('bubble <- ' + nick + (isHost ? '(host)' : '') + ' ' + kind + ' ' + data);
+}
+
+window.pet.onLobbyChat((m) => {
+  showBubble(m && m.nick, !!(m && m.host), m && m.kind, m && m.data);
+});
 
 // ---------- 初始化和事件 ----------
 sprite.addEventListener('load', onSpriteLoad);

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
 import { readStats } from './stats.mjs';
-import { hostLobby, guestJoin, stopLobby, setLobbyLogger } from './lobby.mjs';
+import { hostLobby, guestJoin, stopLobby, setLobbyLogger, sendLobbyChat, scanLobbies } from './lobby.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(__dirname, 'wb-pet.log');
@@ -42,12 +42,19 @@ const DEFAULTS = {
   usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
   userQuit: false, // 本轮 WorkBuddy 会话内被用户手动退出（伴生脚本据此跳过自动拉起）
   nick: '', // 联机大厅昵称（首次使用时输入）
+  layoutVer: 2, // 窗口几何版本：v2 起窗口顶部含气泡区（120px），旧位置记忆作废
 };
 
 // ---------- 联机大厅（内存态，不落盘；nick 持久化在 config） ----------
 let lobbyHandle = null; // host/guest 句柄
 let pendingLobbyAction = null; // 昵称设置完成后要继续的动作
 const lobbyState = { mode: 'idle', code: null, players: [], error: null };
+let discovered = []; // 扫描到的附近大厅 [{code,nick,count,host}]
+let lastChatAt = 0; // 文字/表情发送频控（2 秒）
+const EMOJIS = ['👍', '😂', '🥰', '🎉', '❤️', '😭', '😡', '🤔', '👋', '😴', '🤡', '💪'];
+
+// 互动气泡展示区：窗口在立绘上方加高一块透明区域，气泡渲染在这里
+const BUBBLE_AREA = 120;
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args.join(' ')}`;
@@ -78,6 +85,14 @@ function loadState() {
 }
 
 let state = loadState();
+
+// 几何版本迁移：窗口含气泡区后旧位置坐标语义变化，清空位置记忆（回到左下角）
+if (state.layoutVer !== 2) {
+  state.layoutVer = 2;
+  state.positions = {};
+  state.x = null;
+  state.y = null;
+}
 let saveTimer = null;
 
 // 原子写配置：先写临时文件再 rename 替换，避免半截文件
@@ -192,8 +207,13 @@ function startWBFollow() {
 }
 
 // ---------- 位置 ----------
+// 窗口几何：底部对齐。窗口总高 = 立绘高(petH) + 气泡区(BUBBLE_AREA)，窗口顶 = 立绘底 - 总高
 function petH() {
   return Math.round(PET_HEIGHT * (state.scale || 0.7));
+}
+
+function winHeight() {
+  return petH() + BUBBLE_AREA;
 }
 
 function winWidth(char) {
@@ -203,7 +223,7 @@ function winWidth(char) {
 function dockPos(char) {
   const wa = screen.getPrimaryDisplay().workArea;
   const w = winWidth(char);
-  const h = petH();
+  const h = winHeight();
   return { x: wa.x, y: wa.y + wa.height - h, w, h };
 }
 
@@ -228,7 +248,7 @@ function savePos(x, y) {
     x,
     y,
     width: winWidth(getChar(state.char)),
-    height: petH(),
+    height: winHeight(),
   });
   state.positions[dispKey(disp)] = { x, y };
   state.x = null;
@@ -517,16 +537,16 @@ function setChar(id) {
     nx = d.x;
     ny = d.y;
   } else {
-    // 保持左下角不动
+    // 保持左下角不动（底部对齐：总高变化中气泡区恒定，等价于立绘高差）
     nx = ox;
     ny = oy + prevH - nh;
     savePos(nx, ny);
   }
   saveState();
 
-  win.setBounds({ x: nx, y: ny, width: nw, height: nh });
+  win.setBounds({ x: nx, y: ny, width: nw, height: nh + BUBBLE_AREA });
   win.webContents.send('char', next.id);
-  log('char ->', next.id, JSON.stringify({ nx, ny, nw, nh }));
+  log('char ->', next.id, JSON.stringify({ nx, ny, nw, nh: nh + BUBBLE_AREA }));
 }
 
 // ---------- 大小 ----------
@@ -557,8 +577,8 @@ function applyScale(s) {
     savePos(nx, ny);
   }
   saveState();
-  win.setBounds({ x: nx, y: ny, width: nw, height: nh });
-  log('scale ->', v, JSON.stringify({ nx, ny, nw, nh }));
+  win.setBounds({ x: nx, y: ny, width: nw, height: nh + BUBBLE_AREA });
+  log('scale ->', v, JSON.stringify({ nx, ny, nw, nh: nh + BUBBLE_AREA }));
 }
 
 // ---------- 剩余余额设置小窗 ----------
@@ -622,12 +642,54 @@ function lobbyUpdate(s) {
   log('lobby ->', lobbyState.mode, lobbyState.code || '', lobbyState.players.length + '人', lobbyState.error || '');
 }
 
+// 收到互动消息（房主转发/自己发出）→ 桌宠头顶气泡
+function lobbyChatHandler(m) {
+  const p = lobbyState.players.find((x) => x.id === m.id);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('lobby-chat', {
+      nick: m.nick,
+      host: !!(p && p.host),
+      kind: m.kind,
+      data: m.data,
+    });
+  }
+  log('lobby chat', m.nick || '?', m.kind, m.data || '');
+}
+
+let scanning = false;
+function scanNearby() {
+  if (scanning) return;
+  scanning = true;
+  discovered = [];
+  log('lobby scan start');
+  scanLobbies()
+    .then((list) => {
+      discovered = list || [];
+      log('lobby scan done,', discovered.length, 'found:', discovered.map((d) => d.code + '(' + d.nick + 'x' + d.count + ')').join(', ') || 'none');
+    })
+    .finally(() => {
+      scanning = false;
+    });
+}
+
+function sendChatRateLimited(kind, data) {
+  const now = Date.now();
+  if (now - lastChatAt < 2000) {
+    log('chat rate limited, drop', kind, data);
+    return;
+  }
+  lastChatAt = now;
+  if (!sendLobbyChat(kind, data)) {
+    log('chat send failed: not in lobby');
+  }
+}
+
 function startHostLobby() {
-  lobbyHandle = hostLobby({ nick: state.nick, onUpdate: lobbyUpdate });
+  lobbyHandle = hostLobby({ nick: state.nick, onUpdate: lobbyUpdate, onChat: lobbyChatHandler });
 }
 
 function startJoinLobby(code) {
-  lobbyHandle = guestJoin({ code, nick: state.nick, onUpdate: lobbyUpdate });
+  lobbyHandle = guestJoin({ code, nick: state.nick, onUpdate: lobbyUpdate, onChat: lobbyChatHandler });
 }
 
 function lobbyStop() {
@@ -736,7 +798,7 @@ function showMenu() {
     }
   }
 
-  // 联机大厅（局域网）：状态行 + 玩家列表只读行 + 操作
+  // 联机大厅（局域网）：状态行 + 玩家名牌列表只读行 + 互动 + 操作
   const lb = lobbyState;
   const lobbyRows = [];
   if (lb.mode === 'idle') {
@@ -748,18 +810,66 @@ function showMenu() {
       label: '🤝 用大厅码加入…',
       click: () => ensureNickThen(() => promptLobbyInput('code')),
     });
-    if (lb.error) lobbyRows.push({ label: `  ⚠ ${lb.error}`, enabled: false });
+    // 扫描附近（同一网络）的大厅，点击行即可无密码直接加入
+    if (scanning) {
+      lobbyRows.push({ label: '  🔍 正在扫描附近的大厅…', enabled: false });
+    } else {
+      lobbyRows.push({ label: '🔍 扫描附近的大厅', click: () => scanNearby() });
+    }
+    if (discovered.length) {
+      for (const d of discovered.slice(0, 6)) {
+        lobbyRows.push({
+          label: `  🏠 ${d.nick} 的大厅（${d.count} 人）· ${d.code}`,
+          click: () => {
+            if (state.nick) startJoinLobby(d.code);
+            else {
+              pendingLobbyAction = () => startJoinLobby(d.code);
+              promptLobbyInput('nick');
+            }
+          },
+        });
+      }
+    } else if (lb.error) {
+      lobbyRows.push({ label: `  ⚠ ${lb.error}`, enabled: false });
+    }
   } else {
     const who = lb.mode === 'hosting' ? '大厅' : '已加入';
     lobbyRows.push({ label: `🤝 ${who} ${lb.code}（${lb.players.length} 人）`, enabled: false });
+    // 玩家名牌列表（👑 房主 / 🟢 成员）
     for (const p of lb.players.slice(0, 8)) {
       lobbyRows.push({ label: `  ${p.host ? '👑' : '🟢'} ${p.nick}`, enabled: false });
     }
     if (lb.players.length > 8) lobbyRows.push({ label: `  … 共 ${lb.players.length} 人`, enabled: false });
+    lobbyRows.push({ type: 'separator' });
+    // 互动：文字气泡 / 表情，全员桌宠头顶实时展示
     lobbyRows.push({
-      label: '📋 复制邀请码',
+      label: '💬 发消息…',
+      click: () => {
+        if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.focus();
+        else promptLobbyInput('text');
+      },
+    });
+    lobbyRows.push({
+      label: '😀 发表情',
+      submenu: EMOJIS.map((e) => ({
+        label: e,
+        click: () => sendChatRateLimited('emoji', e),
+      })),
+    });
+    lobbyRows.push({ type: 'separator' });
+    lobbyRows.push({
+      label: '📋 一键邀请（复制邀请码）',
       click: () => {
         clipboard.writeText(lb.code || '');
+        // 本机气泡提示，确认复制成功
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('lobby-chat', {
+            nick: '邀请码 ' + (lb.code || ''),
+            host: false,
+            kind: 'text',
+            data: '已复制，发给好友即可加入',
+          });
+        }
         log('lobby code copied ->', lb.code);
       },
     });
@@ -904,6 +1014,25 @@ ipcMain.on('pet:set-balance', (_e, v) => {
 
 ipcMain.on('pet:set-nick', (_e, v) => setNick(v));
 ipcMain.on('pet:set-lobby-code', (_e, v) => setLobbyCode(v));
+ipcMain.on('pet:close-lobby-input', () => {
+  if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+});
+
+// 互动消息（表情/文字）：频控 2 秒防刷屏，转发到当前大厅（房主广播全员）
+ipcMain.on('pet:lobby-chat', (_e, m) => {
+  const kind = m && m.kind === 'emoji' ? 'emoji' : 'text';
+  const data = String((m && m.data) || '').trim();
+  if (!data) return;
+  if (kind === 'text' && data.length > 60) return;
+  if (kind === 'emoji' && data.length > 16) return;
+  const now = Date.now();
+  if (now - lastChatAt < 2000) {
+    log('chat rate limited, drop', kind, data.slice(0, 12));
+    return;
+  }
+  lastChatAt = now;
+  sendLobbyChat(kind, data);
+});
 
 ipcMain.on('pet:log', (_e, msg) => {
   log('renderer:', msg);
@@ -913,7 +1042,7 @@ ipcMain.on('pet:drag-start', () => {
   if (!win || win.isDestroyed() || dragTimer) return;
   const char = getChar(state.char);
   const fixedW = winWidth(char);
-  const fixedH = petH();
+  const fixedH = winHeight();
   const cur = screen.getCursorScreenPoint();
   const [wx, wy] = win.getPosition();
   dragOffset = { dx: wx - cur.x, dy: wy - cur.y };
@@ -942,7 +1071,7 @@ ipcMain.on('pet:drag-end', () => {
     const char = getChar(state.char);
     const [x, y] = win.getPosition();
     const w = winWidth(char);
-    const h = petH();
+    const h = winHeight();
     win.setBounds({ x, y, width: w, height: h });
     savePos(x, y);
   }
@@ -1070,6 +1199,18 @@ app.whenReady().then(() => {
       const code = String(process.env.WBPET_LOBBY_JOIN).trim().toUpperCase();
       setTimeout(() => startJoinLobby(code), 4000); // 等房主先起
     }
+    // 测试钩子：WBPET_LOBBY_CHAT=<文字> 加入大厅后自动发一条文字气泡
+    if (process.env.WBPET_LOBBY_CHAT) {
+      setTimeout(() => sendLobbyChat('text', String(process.env.WBPET_LOBBY_CHAT).slice(0, 60)), 9000);
+    }
+    // 测试钩子：WBPET_LOBBY_EMOJI=<表情> 加入大厅后自动发一个表情
+    if (process.env.WBPET_LOBBY_EMOJI) {
+      setTimeout(() => sendLobbyChat('emoji', String(process.env.WBPET_LOBBY_EMOJI).slice(0, 16)), 12000);
+    }
+    // 测试钩子：WBPET_LOBBY_SCAN=1 启动后自动扫描附近大厅并记录日志
+    if (process.env.WBPET_LOBBY_SCAN) {
+      setTimeout(() => scanNearby(), 8000);
+    }
 
     // 屏幕变化时：停靠状态回到左下角；有记忆位置则保留位置、纠正尺寸
     const redock = () => {
@@ -1080,7 +1221,7 @@ app.whenReady().then(() => {
         win.setBounds({ x: d.x, y: d.y, width: d.w, height: d.h });
       } else {
         const [x, y] = win.getPosition();
-        win.setBounds({ x, y, width: winWidth(char), height: petH() });
+        win.setBounds({ x, y, width: winWidth(char), height: winHeight() });
       }
     };
     screen.on('display-metrics-changed', redock);
