@@ -38,11 +38,15 @@ electron ./app
 | `WBPET_USERDATA=<dir>` | 重定向 userData（多实例隔离测试）；看门狗 exit.flag 路径同步生效，不再误判重启 |
 | `WBPET_LOBBY_HOST=1` | 启动即创建大厅（配 `WBPET_LOBBY_NICK` 指定昵称），方便双实例联机自测 |
 | `WBPET_LOBBY_JOIN=<码>` | 启动 4 秒后自动加入指定大厅（配 `WBPET_LOBBY_NICK`） |
+| `WBPET_SOLO_CHAT=<文字>` / `WBPET_SOLO_EMOJI=<表情>` | 单机模式自动发送文字/表情，验证本地气泡 |
+| `WBPET_SET_NICK=<昵称>` / `WBPET_LOBBY_RENAME=<昵称>` | 启动后修改昵称 / 加入大厅后修改昵称 |
+| `WBPET_SET_BALANCE=<数值或 ∞>` | 启动后设置积分余额 |
+| `WBPET_SNAPSHOT_MODE=<0\|1\|2>` | 截图前切换到今日/近 7 天/余额 |
 | `WBPET_BOSS_TEST` / 隔离 userData | 见下 |
 
 ### 隔离测试注意事项
 
-- 测试时若重定向了 `userData`，**看门狗的 exit.flag 路径不会跟着变**（它固定用 `%APPDATA%\wb-pet`），会导致看门狗误判重启——生产环境两者一致，无此问题
+- 测试重定向 `WBPET_USERDATA` 时，看门狗会通过同名环境变量同步 `exit.flag` 路径；截图自检也会主动写 `exit.flag`，避免测试实例被重新拉起
 - Windows 下若 shell 环境带 `ELECTRON_RUN_AS_NODE=1`，electron 会以 Node 模式起不来，启动前要清掉
 
 ## 新增角色
@@ -78,13 +82,22 @@ electron ./app
 ## 联机大厅（v1.2.0+，局域网）
 - 入口：右键菜单「创建大厅 / 用大厅码加入 / 扫描附近的大厅」；首次使用弹昵称窗（存 `config.nick`）
 - 架构（`app/lobby.mjs`，纯 Node 内置模块）：房主 TCP 随机端口监听 + UDP 39324 **被动应答**探测（guest 随机源端口广播 `discover`，`code` 可为 `*` 扫描模式，房主单播回 `found`——多 guest 不抢端口）；6 位大厅码（去混淆字母表）
-- 协议：JSON 行（`\n` 分隔）。c→h: `join/ping/leave/chat`；h→c: `welcome/roster/pong/deny/bye/chat`
+- 协议：JSON 行（`\n` 分隔）。c→h: `join/rename/ping/leave/chat`；h→c: `welcome/roster/rename-ack/pong/deny/bye/chat`
 - 心跳：guest 每 5s ping，房主回 pong（**必须回**，否则 guest 12s 误判房主死亡）；房主 10s 无消息踢人；人数上限 8，昵称查重（重复 join 幂等）
 - 互动（v1.3.0+）：`chat{kind: emoji|text}`——房主收到成员消息后**转发给除发送者外**的所有人（发送者由本地回调显示，避免重复）；主进程 2s 频控；文字 ≤60 字、表情 ≤16 字符
 - 气泡展示：窗口顶部加高 `BUBBLE_AREA=120`（`config.layoutVer=2`，旧位置记忆自动作废清空）；立绘保持底部对齐（`ny = oy + prevH - nh` 用立绘高差，气泡区恒定不参与）；renderer 收 `lobby-chat` IPC 显示名牌气泡 4s
 - 解散：房主 stop 给全员发 `bye`；guest 收 bye/断开回 idle；退出桌宠时 before-quit 自动清理
 - 菜单实时性：roster 推送更新内存，右键打开菜单即最新快照（菜单打开期间不重绘）
 - 测试钩子：`WBPET_LOBBY_CHAT=<文字>`（9s 自动发文字）、`WBPET_LOBBY_EMOJI=<表情>`（12s 自动发）、`WBPET_LOBBY_SCAN=1`（8s 自动扫描）——配 `WBPET_SNAPSHOT` 可截图看气泡渲染
+
+## 昵称、单机互动与无限积分（v1.5.0+）
+
+- **大厅昵称修改**：右键菜单「👤 修改昵称…」或快捷条 👤；`config.nick` 持久化。房主本地更新并广播 roster；guest 发 `rename`，房主查重后回 `rename-ack` 并广播 roster。重复昵称会被拒绝并提示。
+- **单机互动**：`sendChatRateLimited()` 在无大厅时走 `showLocalBubble()`，表情/文字均在本机桌宠头顶展示；`smartLocalReply()` 对问候、感谢、疲惫、加油、玩笑和疑问做本地轻量回应，不联网。
+- **智能快捷互动**：快捷条新增 ✨，按时间段发送早问好/午饭提醒/加油/休息/晚安；单机双击桌宠或 `Ctrl+Alt+M` 可直接打字。
+- **无限积分**：`config.balanceUnlimited=true` 为默认值；统计返回 `balance=null`，renderer 显示 `∞` 且不执行数字滚动。菜单/自定义窗均可切回有限余额。
+- **随机角色默认值**：`autoChar=true`；手动选角色不再自动关闭随机开关，只有用户明确取消勾选才关闭。
+- **测试**：`node tools/test-lobby-rename.mjs` 验证房主/成员改名、名单同步、重复昵称拒绝和改名后消息名牌；`WBPET_SOLO_CHAT`、`WBPET_SOLO_EMOJI`、`WBPET_SET_NICK`、`WBPET_SET_BALANCE`、`WBPET_SNAPSHOT_MODE` 可用于界面自检。
 
 ## 运行时行为速查
 

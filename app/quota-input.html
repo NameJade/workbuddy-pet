@@ -17,7 +17,7 @@
       gap: 10px;
     }
     input {
-      width: 180px;
+      width: 132px;
       font-size: 16px;
       padding: 6px 10px;
       border-radius: 6px;
@@ -48,10 +48,11 @@
 <body>
   <div class="row">
     <label for="q">积分余额：</label>
-    <input id="q" type="number" min="0" step="0.01">
+    <input id="q" type="number" min="0" step="0.01" placeholder="留空表示无限">
     <button id="ok">保存</button>
+    <button id="unlimited" style="background:#3b8d68">∞ 无限</button>
   </div>
-  <div class="tip">保存后立即生效，之后的消耗会自动从余额中扣减</div>
+  <div class="tip">保存后立即生效；选择无限后积分不再扣减</div>
   <script src="quota-input.js"></script>
 </body>
 </html>

@@ -224,6 +224,7 @@ function fitSprite() {
 
 // ---------- 数字显示 ----------
 function fmtCredit(v) {
+  if (v === null) return '∞';
   return Number(v || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -260,15 +261,29 @@ function rollTo(target) {
 function currentModeValue(s) {
   if (!s || !s.ok) return 0;
   if (mode().id === 'today') return Number(s.today.credit) || 0;
-  if (mode().id === 'balance') return Number(s.balance) || 0;
+  if (mode().id === 'balance') return s.balance === null ? null : Number(s.balance) || 0;
   return Number(s.week.credit) || 0;
+}
+
+function renderModeValue(s) {
+  const v = currentModeValue(s);
+  if (v === null) {
+    if (rollRaf) {
+      cancelAnimationFrame(rollRaf);
+      rollRaf = null;
+    }
+    rollState.cur = 0;
+    setNum('∞');
+    return;
+  }
+  rollTo(v);
 }
 
 function switchMode(idx) {
   modeIdx = ((idx % MODES.length) + MODES.length) % MODES.length;
   labelEl.textContent = mode().label;
   scheduleModeTimer();
-  if (lastStatsOk) rollTo(currentModeValue(lastStats));
+  if (lastStatsOk) renderModeValue(lastStats);
 }
 
 let lastStatsOk = null;
@@ -321,7 +336,7 @@ function onStats(s) {
   }
   lastStatsOk = true;
   const credit = Number(s.today && s.today.credit) || 0;
-  rollTo(currentModeValue(s));
+  renderModeValue(s);
   updateMark(s);
   document.title =
     `今日 ${fmtCredit(credit)}（${s.today.reqs} 次）· 近 7 天 ${fmtCredit(s.week.credit)} · 上下文 ${s.context.pct}%`;
@@ -455,7 +470,7 @@ function setPageVisible(visible) {
     }
   } else {
     startIdleTimer();
-    if (lastStatsOk) rollTo(currentModeValue(lastStats));
+    if (lastStatsOk) renderModeValue(lastStats);
   }
   window.pet.log('visibility -> ' + (visible ? 'visible' : 'hidden'));
 }
@@ -541,6 +556,11 @@ function endDrag(e) {
 
 stage.addEventListener('pointerup', endDrag);
 stage.addEventListener('pointercancel', endDrag);
+// 单机模式下双击直接进入聊天，保留单击戳一戳的乐趣
+stage.addEventListener('dblclick', (e) => {
+  e.preventDefault();
+  if (!inRoom) beginChat();
+});
 
 // ---------- 联机互动气泡（表情 / 文字 + 发送者名牌） ----------
 let bubbleHideTimer = null;
@@ -646,8 +666,23 @@ quickbarEl.addEventListener('click', (e) => {
   }
   const act = btn.dataset.act;
   if (act === 'chat') beginChat();
+  else if (act === 'smart') sendSmartPhrase();
+  else if (act === 'nick') window.pet.quickNick();
   else if (act === 'rename') window.pet.quickRename();
 });
+
+// 智能问候：按当前时间选择更合适的互动内容，单机/房间模式都可用
+function sendSmartPhrase() {
+  const h = new Date().getHours();
+  let text;
+  if (h >= 5 && h < 10) text = '早呀，今天也要加油！';
+  else if (h >= 11 && h < 14) text = '午饭时间，记得吃点好的～';
+  else if (h >= 14 && h < 18) text = '加油，完成一小步也很棒！';
+  else if (h >= 18 && h < 23) text = '辛苦啦，休息一下吧～';
+  else text = '夜深了，早点睡哦。';
+  if (inRoom) text = '大家好，' + text;
+  window.pet.sendLobbyText(text);
+}
 
 // ---------- 桌宠内直接打字（Bongo Cat 键盘模式：输入即表演） ----------
 const DECO_CHARS = 'qwertyuiopasdfghjklzxcvbnmQWERTYUIOPASDFGHJKLZXCVBNM1234567890';
@@ -748,6 +783,7 @@ window.addEventListener('resize', () => {
 
 window.pet.onStats(onStats);
 window.pet.onChar((id) => setChar(id));
+window.pet.onMode((idx) => switchMode(idx));
 
 (async function init() {
   const [id, stats] = await Promise.all([window.pet.char(), window.pet.stats()]);

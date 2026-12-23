@@ -14,10 +14,10 @@
 // - host 关闭/解散 → 给所有 guest 发 bye 后断开；guest 收 bye 或连接断开 → 回到空闲。
 //
 // 协议（每条一行 JSON + '\n'，仅房主接受连接）：
-//   c→h: {"t":"join","nick":..} / {"t":"ping"} / {"t":"leave"}
+//   c→h: {"t":"join","nick":..} / {"t":"rename","nick":..} / {"t":"ping"} / {"t":"leave"}
 //        （UDP 探测：c 广播 {"t":"discover","code":..}，code 可为 "*" 扫描全部大厅，h 单播回 {"t":"found",...}）
 //   h→c: {"t":"welcome","id":..,"code":..,"players":[..]} / {"t":"roster","players":[..]}
-//        {"t":"pong"} / {"t":"deny","msg":..} / {"t":"bye","msg":..}
+//        {"t":"rename-ack","ok":..,"nick":..,"msg":..} / {"t":"pong"} / {"t":"deny","msg":..} / {"t":"bye","msg":..}
 //        {"t":"chat","id":..,"nick":..,"kind":"emoji"|"text","data":..}  ← 房主转发给除发送者外的所有人
 import net from 'node:net';
 import dgram from 'node:dgram';
@@ -56,6 +56,7 @@ export function createLobby({ nick, onUpdate, onChat }) {
   const code = genCode();
   let udp = null;
   let server = null;
+  let tcpPort = 0;
   let kickTimer = null;
   let closed = false;
 
@@ -78,7 +79,7 @@ export function createLobby({ nick, onUpdate, onChat }) {
 
   const emit = (patch) => {
     if (closed) return;
-    onUpdate({ state: 'hosting', code, players: roster(), ...patch });
+    onUpdate({ state: 'hosting', id: 'host', code, players: roster(), ...patch });
   };
 
   const sendLine = (sock, obj) => {
@@ -102,6 +103,21 @@ export function createLobby({ nick, onUpdate, onChat }) {
       if (p.socket) sendLine(p.socket, msg);
     }
     chatEmit(msg);
+  }
+
+  // 房主改名：更新本机玩家并广播最新名单
+  function hostRenameNick(raw) {
+    const n = cleanNick(raw);
+    if (!n) return { ok: false, msg: '昵称不能为空' };
+    const dup = [...players.values()].find((p) => p.id !== 'host' && p.nick === n);
+    if (dup) return { ok: false, msg: `昵称「${n}」已被使用，换一个试试` };
+    const p = players.get('host');
+    const old = p.nick;
+    p.nick = n;
+    emit();
+    broadcastRoster();
+    logLocal(`lobby: host rename ${old} -> ${n}`);
+    return { ok: true, nick: n };
   }
 
   function removePlayer(id, reason) {
@@ -174,6 +190,25 @@ export function createLobby({ nick, onUpdate, onChat }) {
             } else if (m.t === 'ping') {
               // 回 pong：加入者靠收到的任何消息刷新"房主存活"判定
               sendLine(sock, { t: 'pong' });
+            } else if (m.t === 'rename' && joined) {
+              const p = players.get(joined);
+              const n = cleanNick(m.nick);
+              if (!p) continue;
+              if (!n) {
+                sendLine(sock, { t: 'rename-ack', ok: false, msg: '昵称不能为空' });
+                continue;
+              }
+              const dup = [...players.values()].find((q) => q.id !== joined && q.nick === n);
+              if (dup) {
+                sendLine(sock, { t: 'rename-ack', ok: false, msg: `昵称「${n}」已被使用，换一个试试` });
+                continue;
+              }
+              const old = p.nick;
+              p.nick = n;
+              sendLine(sock, { t: 'rename-ack', ok: true, nick: n });
+              emit();
+              broadcastRoster();
+              logLocal(`lobby: ${old} -> ${n}`);
             } else if (m.t === 'chat' && joined) {
               // 成员发言：房主本机显示 + 转发给除发送者外的所有人
               const p = players.get(joined);
@@ -256,7 +291,7 @@ export function createLobby({ nick, onUpdate, onChat }) {
           }
           if (m && m.t === 'discover' && (m.code === code || m.code === '*')) {
             const reply = Buffer.from(
-              JSON.stringify({ t: 'found', code, port, nick: cleanNick(nick), count: players.size })
+              JSON.stringify({ t: 'found', code, port, nick: players.get('host').nick, count: players.size })
             );
             try {
               s.send(reply, rinfo.port, rinfo.address);
@@ -273,6 +308,7 @@ export function createLobby({ nick, onUpdate, onChat }) {
   (async () => {
     try {
       const port = await startServer();
+      tcpPort = port;
       startDiscovery(port);
       kickTimer = setInterval(() => {
         const now = Date.now();
@@ -292,7 +328,9 @@ export function createLobby({ nick, onUpdate, onChat }) {
   return {
     role: 'host',
     code,
+    get port() { return tcpPort; },
     sendChat: hostSendChat,
+    rename: hostRenameNick,
     stop() {
     if (closed) return;
     closed = true;
@@ -325,8 +363,9 @@ export function createLobby({ nick, onUpdate, onChat }) {
 }
 
 // ---------- 加入者 ----------
-export function joinLobby({ code, nick, onUpdate, onChat }) {
+export function joinLobby({ code, nick, onUpdate, onChat, endpoint }) {
   code = String(code || '').trim().toUpperCase();
+  nick = cleanNick(nick) || '玩家';
   let udp = null;
   let sock = null;
   let findTimer = null;
@@ -349,7 +388,7 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
 
   const emit = (patch) => {
     if (closed) return;
-    onUpdate({ state: 'joined', code, players: lastRoster, ...patch });
+    onUpdate({ state: 'joined', id: myId, code, players: lastRoster, ...patch });
   };
 
   function stopInternal() {
@@ -408,6 +447,14 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
         } else if (m.t === 'roster') {
           lastRoster = Array.isArray(m.players) ? m.players : [];
           emit();
+        } else if (m.t === 'rename-ack') {
+          if (m.ok) {
+            nick = cleanNick(m.nick) || nick;
+            lastRoster = lastRoster.map((p) => (p.id === myId ? { ...p, nick } : p));
+            emit();
+          } else {
+            emit({ error: m.msg || '昵称修改失败' });
+          }
         } else if (m.t === 'chat') {
           // 房主转发的互动消息（已排除发送者回环）
           const kind = m.kind === 'emoji' ? 'emoji' : m.kind === 'typing' ? 'typing' : 'text';
@@ -445,9 +492,17 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
     });
   }
 
+  const handle = { role: 'guest', code, sendChat: guestSendChat, rename: guestRenameNick, stop: stopInternal };
+
+  // 测试/内网直连兜底：已知房主地址时跳过 UDP 发现
+  if (endpoint && endpoint.port) {
+    connect(Number(endpoint.port), endpoint.host || '127.0.0.1');
+    return handle;
+  }
+
   if (!code) {
     fail('请输入大厅码');
-    return { role: 'guest', code: '', stop: stopInternal };
+    return handle;
   }
 
   // 1) 随机源端口广播探测（不占固定端口，多个加入者互不冲突），房主单播应答
@@ -508,13 +563,25 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
     if (!sock || closed) return;
     try {
       sock.write(JSON.stringify({ t: 'chat', kind, data }) + '\n');
-      chatEmit({ id: myId, nick: cleanNick(nick) || '玩家', kind, data });
+      chatEmit({ id: myId, nick, kind, data });
     } catch {
       /* ignore */
     }
   }
 
-  return { role: 'guest', code, sendChat: guestSendChat, stop: stopInternal };
+  function guestRenameNick(raw) {
+    const n = cleanNick(raw);
+    if (!n) return { ok: false, msg: '昵称不能为空' };
+    if (!sock || closed || !myId) return { ok: false, msg: '尚未加入大厅' };
+    try {
+      sock.write(JSON.stringify({ t: 'rename', nick: n }) + '\n');
+      return { ok: true, pending: true };
+    } catch {
+      return { ok: false, msg: '发送失败，请稍后重试' };
+    }
+  }
+
+  return handle;
 }
 
 // ---------- 公共 ----------
@@ -552,6 +619,12 @@ export function sendLobbyChat(kind, data) {
   if (!active || typeof active.sendChat !== 'function') return false;
   active.sendChat(kind, data);
   return true;
+}
+
+// 修改当前大厅中的昵称；未在大厅时返回 false
+export function renameLobbyNick(nick) {
+  if (!active || typeof active.rename !== 'function') return false;
+  return active.rename(nick);
 }
 
 // 扫描附近（同一局域网）已创建的大厅：广播通配 discover，收集 2s 内的应答。

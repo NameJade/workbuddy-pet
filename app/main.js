@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
 import { readStats } from './stats.mjs';
-import { hostLobby, guestJoin, stopLobby, setLobbyLogger, sendLobbyChat, scanLobbies } from './lobby.mjs';
+import { hostLobby, guestJoin, stopLobby, setLobbyLogger, sendLobbyChat, renameLobbyNick, scanLobbies } from './lobby.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(__dirname, 'wb-pet.log');
@@ -41,8 +41,9 @@ const DEFAULTS = {
   y: null,
   scale: 0.7,
   positions: {},
-  autoChar: true,
-  balance: 2000, // 剩余余额（可手动设置，之后的消耗自动扣减）
+  autoChar: true, // 默认开启每 30 分钟随机换角色
+  balance: 2000, // 剩余余额（balanceUnlimited=false 时使用）
+  balanceUnlimited: true, // 无限积分：不扣减，展示为 ∞
   usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
   userQuit: false, // 本轮 WorkBuddy 会话内被用户手动退出（伴生脚本据此跳过自动拉起）
   nick: '', // 联机大厅昵称（首次使用时输入）
@@ -53,7 +54,8 @@ const DEFAULTS = {
 // ---------- 联机大厅（内存态，不落盘；nick 持久化在 config） ----------
 let lobbyHandle = null; // host/guest 句柄
 let pendingLobbyAction = null; // 昵称设置完成后要继续的动作
-const lobbyState = { mode: 'idle', code: null, players: [], error: null };
+let pendingNickRename = null; // guest 改名等待房主确认：{prev,next}
+const lobbyState = { mode: 'idle', code: null, selfId: null, players: [], error: null };
 let discovered = []; // 扫描到的附近大厅 [{code,nick,count,host}]
 let lastChatAt = 0; // 文字/表情发送频控（2 秒）
 const EMOJIS = ['👍', '😂', '🥰', '🎉', '❤️', '😭', '😡', '🤔', '👋', '😴', '🤡', '💪'];
@@ -292,13 +294,15 @@ function applyStats(s) {
     } else {
       const delta = used - Number(state.usedBase);
       if (delta > 0) {
-        state.balance = Math.round(((Number(state.balance) || 0) - delta) * 100) / 100;
         state.usedBase = used;
-        saveStateSoon();
-        log('balance deduct', -delta, '->', state.balance);
+        if (!state.balanceUnlimited) {
+          state.balance = Math.round(((Number(state.balance) || 0) - delta) * 100) / 100;
+          saveStateSoon();
+          log('balance deduct', -delta, '->', state.balance);
+        }
       }
     }
-    s.balance = Number(state.balance) || 0;
+    s.balance = state.balanceUnlimited ? null : Number(state.balance) || 0;
   }
   lastStats = s;
   if (statsWaiters.length) {
@@ -624,7 +628,7 @@ function promptBalance() {
   quotaWin.webContents.once('did-finish-load', () => {
     if (quotaWin && !quotaWin.isDestroyed()) {
       quotaWin.focus();
-      quotaWin.webContents.send('balance', state.balance || 2000);
+      quotaWin.webContents.send('balance', state.balanceUnlimited ? null : state.balance);
       log('quota win opened');
     }
   });
@@ -633,14 +637,17 @@ function promptBalance() {
   });
 }
 
-// 设置余额：先取一份最新统计把消耗基线对齐，只扣之后的新消耗
+// 设置余额：n=null 表示无限；否则先取最新统计对齐消耗基线
 function setBalance(n) {
-  const bal = Math.round(Number(n) * 100) / 100;
+  const unlimited = n === null || n === '∞';
+  const bal = unlimited ? null : Math.round(Number(n) * 100) / 100;
+  if (!unlimited && (!Number.isFinite(bal) || bal < 0)) return;
   getStatsNow(1000).then((s) => {
-    state.balance = bal;
+    state.balanceUnlimited = unlimited;
+    if (!unlimited) state.balance = bal;
     if (s && s.ok) state.usedBase = Number(s.total && s.total.credit) || 0;
     saveState();
-    log('balance set ->', state.balance, 'base', state.usedBase);
+    log('balance set ->', unlimited ? '∞' : state.balance, 'base', state.usedBase);
     pushStats();
   });
 }
@@ -649,16 +656,34 @@ function setBalance(n) {
 setLobbyLogger((...args) => log(...args));
 
 function lobbyUpdate(s) {
+  const prevError = lobbyState.error;
   lobbyState.mode = s.state === 'hosting' || s.state === 'joined' ? s.state : 'idle';
   lobbyState.code = s.code || null;
+  lobbyState.selfId = s.id || null;
   lobbyState.players = Array.isArray(s.players) ? s.players : [];
   lobbyState.error = s.error || null;
+  if (pendingNickRename) {
+    const self = lobbyState.players.find((p) => p.id === lobbyState.selfId);
+    if (lobbyState.error) {
+      state.nick = pendingNickRename.prev;
+      pendingNickRename = null;
+      saveState();
+    } else if (self && self.nick === pendingNickRename.next) {
+      const applied = pendingNickRename.next;
+      pendingNickRename = null;
+      showLocalBubble('提示', 'text', `昵称已同步为「${applied}」`);
+    }
+  }
+  if (lobbyState.error && lobbyState.error !== prevError) {
+    showLocalBubble('提示', 'text', lobbyState.error);
+  }
   log('lobby ->', lobbyState.mode, lobbyState.code || '', lobbyState.players.length + '人', lobbyState.error || '');
   // 推送房间状态给渲染层（决定点桌宠是打字还是戳一戳）
   if (win && !win.isDestroyed()) {
     win.webContents.send('lobby-state', {
       mode: lobbyState.mode,
       code: lobbyState.code,
+      selfId: lobbyState.selfId,
       players: lobbyState.players,
     });
   }
@@ -676,6 +701,31 @@ function lobbyChatHandler(m) {
     });
   }
   log('lobby chat', m.nick || '?', m.kind, m.data || '');
+}
+
+// 单机模式：在本机桌宠头顶展示表情/文字，不经过大厅协议
+function showLocalBubble(nick, kind, data, host = false) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('lobby-chat', { nick, host, kind, data });
+}
+
+let localReplyTimer = null;
+function smartLocalReply(text) {
+  if (lobbyState.mode !== 'idle') return;
+  const t = String(text || '').trim();
+  let reply = '';
+  if (/^(你好|嗨|哈喽|hello|hi)/i.test(t)) reply = '你好呀，今天也要加油！';
+  else if (/(谢谢|感谢|多谢)/.test(t)) reply = '不客气～能帮上你就好。';
+  else if (/(累|疲惫|难过|烦|压力)/.test(t)) reply = '先休息一下吧，你已经很努力了。';
+  else if (/(加油|努力|坚持)/.test(t)) reply = '一起加油，我会陪着你。';
+  else if (/(笑话|逗我|开心)/.test(t)) reply = '我不会讲笑话，但我会一直陪着你。';
+  else if (/[?？]$/.test(t)) reply = '这个问题有点难，我觉得你最了解答案。';
+  if (!reply) return;
+  if (localReplyTimer) clearTimeout(localReplyTimer);
+  localReplyTimer = setTimeout(() => {
+    localReplyTimer = null;
+    if (lobbyState.mode === 'idle') showLocalBubble(displayCharName(state.char), 'text', reply);
+  }, 650);
 }
 
 let scanning = false;
@@ -707,7 +757,9 @@ function sendChatRateLimited(kind, data) {
   }
   lastChatAt = now;
   if (!sendLobbyChat(kind, data)) {
-    log('chat send failed: not in lobby');
+    showLocalBubble(state.nick || '我', kind, data);
+    if (kind === 'text') smartLocalReply(data);
+    log('local chat', kind, data);
   }
 }
 
@@ -725,7 +777,9 @@ function lobbyStop() {
     stopLobby();
     lobbyState.mode = 'idle';
     lobbyState.code = null;
+    lobbyState.selfId = null;
     lobbyState.players = [];
+    pendingNickRename = null;
     log('lobby stopped by user');
   }
 }
@@ -782,10 +836,36 @@ function cleanNickForLobby(n) {
 }
 
 function setNick(n) {
-  state.nick = String(n || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 20);
+  const next = cleanNickForLobby(n);
+  const inLobby = lobbyState.mode === 'hosting' || lobbyState.mode === 'joined';
+  if (inLobby && !next) {
+    showLocalBubble('提示', 'text', '大厅昵称不能为空');
+    return;
+  }
+  if (inLobby) {
+    const dup = lobbyState.players.find((p) => p.id !== lobbyState.selfId && p.nick === next);
+    if (dup) {
+      showLocalBubble('提示', 'text', `昵称「${next}」已被使用，换一个试试`);
+      return;
+    }
+  }
+  const prev = state.nick;
+  state.nick = next;
+  if (inLobby) {
+    const result = renameLobbyNick(next);
+    if (result === false || (result && result.ok === false)) {
+      state.nick = prev;
+      showLocalBubble('提示', 'text', (result && result.msg) || '昵称修改失败');
+      return;
+    }
+    if (result && result.pending) pendingNickRename = { prev, next };
+  }
   saveState();
   log('nick set ->', state.nick);
   if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+  if (inLobby) {
+    showLocalBubble('提示', 'text', pendingNickRename ? '正在同步昵称…' : `昵称已修改为「${next}」`);
+  }
   const action = pendingLobbyAction;
   pendingLobbyAction = null;
   if (action) action();
@@ -829,7 +909,12 @@ function showMenu() {
 
   // 联机大厅（局域网）：状态行 + 玩家名牌列表只读行 + 互动 + 操作
   const lb = lobbyState;
-  const lobbyRows = [];
+  const lobbyRows = [
+    {
+      label: `👤 修改昵称…${state.nick ? `（当前：${state.nick}）` : ''}`,
+      click: () => promptLobbyInput('nick'),
+    },
+  ];
   if (lb.mode === 'idle') {
     lobbyRows.push({
       label: '🤝 创建大厅',
@@ -864,6 +949,7 @@ function showMenu() {
   } else {
     const who = lb.mode === 'hosting' ? '大厅' : '已加入';
     lobbyRows.push({ label: `🤝 ${who} ${lb.code}（${lb.players.length} 人）`, enabled: false });
+    if (lb.error) lobbyRows.push({ label: `  ⚠ ${lb.error}`, enabled: false });
     // 玩家名牌列表（👑 房主 / 🟢 成员）
     for (const p of lb.players.slice(0, 8)) {
       lobbyRows.push({ label: `  ${p.host ? '👑' : '🟢'} ${p.nick}`, enabled: false });
@@ -921,14 +1007,7 @@ function showMenu() {
           label: displayCharName(c),
           type: 'radio',
           checked: c.id === state.char,
-          click: () => {
-            // 手动选角色时关掉随机轮换，避免半小时后被换掉
-            if (state.autoChar) {
-              state.autoChar = false;
-              saveState();
-            }
-            setChar(c.id);
-          },
+          click: () => setChar(c.id),
         })),
         { type: 'separator' },
         {
@@ -966,12 +1045,18 @@ function showMenu() {
     },
     { type: 'separator' },
     {
-      label: '积分余额',
+      label: `积分余额：${state.balanceUnlimited ? '∞ 无限' : fmt2(state.balance)}`,
       submenu: [
+        {
+          label: '∞ 无限积分（不扣减）',
+          type: 'radio',
+          checked: !!state.balanceUnlimited,
+          click: () => setBalance(null),
+        },
         ...[2000, 4000, 6000, 8000, 10000].map((v) => ({
           label: `${v} 分`,
           type: 'radio',
-          checked: (state.balance || 2000) === v,
+          checked: !state.balanceUnlimited && Number(state.balance) === v,
           click: () => setBalance(v),
         })),
         { label: '自定义…', click: () => promptBalance() },
@@ -1027,6 +1112,9 @@ function maybeSnapshot() {
   if (!snap) return;
   const delay = Number(process.env.WBPET_SNAPSHOT_DELAY || 3500);
   win.webContents.once('did-finish-load', () => {
+    if (process.env.WBPET_SNAPSHOT_MODE != null) {
+      win.webContents.send('mode', Number(process.env.WBPET_SNAPSHOT_MODE) || 0);
+    }
     setTimeout(async () => {
       try {
         const img = await win.webContents.capturePage();
@@ -1035,6 +1123,8 @@ function maybeSnapshot() {
       } catch (e) {
         log('snapshot fail', e.message);
       }
+      // 截图自检属于正常退出，避免看门狗把测试实例重新拉起
+      try { fs.writeFileSync(EXIT_FLAG, String(Date.now())); } catch { /* ignore */ }
       app.exit(0);
     }, delay);
   });
@@ -1052,8 +1142,11 @@ ipcMain.on('pet:set-ignore', (_e, flag) => {
 });
 
 ipcMain.on('pet:set-balance', (_e, v) => {
-  const n = Math.round(Number(v) * 100) / 100;
-  if (n > 0) setBalance(n);
+  if (v === null || v === '∞') setBalance(null);
+  else {
+    const n = Math.round(Number(v) * 100) / 100;
+    if (Number.isFinite(n) && n >= 0) setBalance(n);
+  }
   if (quotaWin && !quotaWin.isDestroyed()) quotaWin.close();
 });
 
@@ -1080,8 +1173,9 @@ ipcMain.on('pet:quick-emoji', (_e, e) => {
   if (s) sendChatRateLimited('emoji', s);
 });
 
-// 快捷条「✏️」→ 重命名当前角色
+// 快捷条「✏️」→ 重命名当前角色；「👤」→ 修改大厅昵称
 ipcMain.on('pet:quick-rename', () => promptLobbyInput('rename'));
+ipcMain.on('pet:quick-nick', () => promptLobbyInput('nick'));
 
 // 桌宠内直接打字发送
 ipcMain.on('pet:send-text', (_e, t) => {
@@ -1091,7 +1185,9 @@ ipcMain.on('pet:send-text', (_e, t) => {
 
 // 「正在输入」状态同步（不走频控，实时性优先）
 ipcMain.on('pet:send-typing', (_e, on) => {
-  sendLobbyChat('typing', on ? '1' : '0');
+  if (lobbyState.mode === 'hosting' || lobbyState.mode === 'joined') {
+    sendLobbyChat('typing', on ? '1' : '0');
+  }
 });
 
 // 聚焦主窗口（桌宠内打字需要窗口拿到键盘焦点）
@@ -1109,13 +1205,7 @@ ipcMain.on('pet:lobby-chat', (_e, m) => {
   if (!data) return;
   if (kind === 'text' && data.length > 60) return;
   if (kind === 'emoji' && data.length > 16) return;
-  const now = Date.now();
-  if (now - lastChatAt < 2000) {
-    log('chat rate limited, drop', kind, data.slice(0, 12));
-    return;
-  }
-  lastChatAt = now;
-  sendLobbyChat(kind, data);
+  sendChatRateLimited(kind, data);
 });
 
 ipcMain.on('pet:log', (_e, msg) => {
@@ -1336,6 +1426,19 @@ app.whenReady().then(() => {
     if (process.env.WBPET_TYPING) {
       setTimeout(() => sendLobbyChat('typing', '1'), 9000);
       setInterval(() => sendLobbyChat('typing', '1'), 3000);
+    }
+    // 测试钩子：单机模式自动发表情/文字，验证本地气泡链路
+    if (process.env.WBPET_SOLO_EMOJI) {
+      setTimeout(() => sendChatRateLimited('emoji', String(process.env.WBPET_SOLO_EMOJI).slice(0, 16)), 5500);
+    }
+    if (process.env.WBPET_SOLO_CHAT) {
+      setTimeout(() => sendChatRateLimited('text', String(process.env.WBPET_SOLO_CHAT).slice(0, 60)), 7000);
+    }
+    // 测试钩子：启动后修改昵称/积分，验证配置与大厅同步
+    if (process.env.WBPET_SET_NICK) setTimeout(() => setNick(process.env.WBPET_SET_NICK), 5000);
+    if (process.env.WBPET_LOBBY_RENAME) setTimeout(() => setNick(process.env.WBPET_LOBBY_RENAME), 10000);
+    if (process.env.WBPET_SET_BALANCE) {
+      setTimeout(() => setBalance(process.env.WBPET_SET_BALANCE === '∞' ? null : Number(process.env.WBPET_SET_BALANCE)), 5000);
     }
 
     // 屏幕变化时：停靠状态回到左下角；有记忆位置则保留位置、纠正尺寸
