@@ -65,8 +65,17 @@ electron ./app
 - `usedBase`（余额基线）在统计库被重置后会错位 → 已有 `used < usedBase` 重锚逻辑
 - 老板键冲突时注册会失败（`boss key register FAILED`），不影响其他功能
 
-## 联机大厅（v1.2.0+，局域网）
+## Bongo Cat 式交互（v1.4.0+）
 
+- **悬停快捷条**：鼠标悬停立绘 → 头顶浮现 `#quickbar`（6 表情 + 💬 + ✏️）；展开时窗口临时取消点击穿透（`setInteractive(true)`），收起后恢复 mask 命中穿透。点按钮 → IPC `pet:quick-emoji` / `pet:quick-chat` / `pet:quick-rename`
+- **桌宠内直接打字**：`#chat-box` 内是真实 `<input>`（支持中文 IME），窗口需 `win.focus()`（`pet:focus-window`）否则收不到输入法；回车发送、Esc 取消；打字机装饰 `#type-deco` 仅在有输入时显示（避免与 placeholder 叠字）
+- **正在输入同步**：chat 协议 `kind='typing'`（data '1'/'0'），**不走 2s 频控**；对方桌宠上方显示「XXX 正在输入…」
+- **角色改名**：`config.charNames[charId]`；菜单「角色」→「✏️ 重命名当前角色…」/「↺ 恢复默认名」；显示名统一走 `displayCharName()`（自定义名优先）
+- **快捷键族**：Ctrl+Alt+B 老板键 / Ctrl+Alt+M 打字 / Ctrl+Alt+E 快捷条（注册失败要容错，本机多实例会互相抢）
+- **浮层定位**：气泡/打字框/输入提示都用 `positionOverSprite()`（立绘正上方，底边贴立绘顶）；打字框另固定在窗口顶部，避免与提示重叠
+- **发现端口池**：UDP 39324~39328 依次尝试占用，guest 向全部端口广播探测 → 同机多开不互相看不见
+
+## 联机大厅（v1.2.0+，局域网）
 - 入口：右键菜单「创建大厅 / 用大厅码加入 / 扫描附近的大厅」；首次使用弹昵称窗（存 `config.nick`）
 - 架构（`app/lobby.mjs`，纯 Node 内置模块）：房主 TCP 随机端口监听 + UDP 39324 **被动应答**探测（guest 随机源端口广播 `discover`，`code` 可为 `*` 扫描模式，房主单播回 `found`——多 guest 不抢端口）；6 位大厅码（去混淆字母表）
 - 协议：JSON 行（`\n` 分隔）。c→h: `join/ping/leave/chat`；h→c: `welcome/roster/pong/deny/bye/chat`
