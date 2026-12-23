@@ -25,6 +25,24 @@
       <div id="bubble-name"></div>
       <div id="bubble-content"></div>
     </div>
+    <!-- 正在输入提示（房间内他人打字时显示） -->
+    <div id="typing-hint"></div>
+    <!-- 桌宠内直接打字（Bongo Cat 式输入即表演）：真实 input，支持中文输入法 -->
+    <div id="chat-box">
+      <div id="type-deco"></div>
+      <input id="chat-input" type="text" maxlength="60" placeholder="说点什么…回车发送">
+    </div>
+    <!-- 悬停快捷条：一键发表情 / 打字 / 改名 -->
+    <div id="quickbar">
+      <button class="qb" data-emo="👍">👍</button>
+      <button class="qb" data-emo="😂">😂</button>
+      <button class="qb" data-emo="🎉">🎉</button>
+      <button class="qb" data-emo="❤️">❤️</button>
+      <button class="qb" data-emo="👋">👋</button>
+      <button class="qb" data-emo="🤔">🤔</button>
+      <button class="qb qb-act" data-act="chat" title="发消息">💬</button>
+      <button class="qb qb-act" data-act="rename" title="重命名当前角色">✏️</button>
+    </div>
   </div>
   <script type="module" src="renderer.mjs"></script>
 </body>

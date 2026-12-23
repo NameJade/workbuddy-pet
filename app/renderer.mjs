@@ -14,6 +14,11 @@ const markEl = $('mark');
 const bubbleEl = $('bubble');
 const bubbleNameEl = $('bubble-name');
 const bubbleContentEl = $('bubble-content');
+const typingHintEl = $('typing-hint');
+const quickbarEl = $('quickbar');
+const chatBoxEl = $('chat-box');
+const chatInputEl = $('chat-input');
+const typeDecoEl = $('type-deco');
 
 const SCREEN_W = 300;
 const SCREEN_H = 170;
@@ -369,6 +374,12 @@ function poke(clientX, clientY) {
   const now = Date.now();
   if (now < angryUntil) return; // 生气期间不再累积
 
+  // 在互动房间里：点一下桌宠直接开始打字（Bongo Cat 式即时响应）
+  if (inRoom) {
+    beginChat();
+    return;
+  }
+
   // 分区：点击点在角色不透明包围盒上部约 40% 内 → 戳头，否则戳身体
   const r = sprite.getBoundingClientRect();
   const headBoundary = bbox.minY + (bbox.maxY - bbox.minY) * 0.4;
@@ -469,7 +480,17 @@ function updateHitTest(e) {
   setInteractive(maskHit(nx, ny));
 }
 
-window.addEventListener('mousemove', updateHitTest, { passive: true });
+window.addEventListener('mousemove', (e) => {
+  // 快捷条展开时保持窗口可交互（否则按钮点不到）；收起时按立绘轮廓做穿透判定
+  if (quickbarOn) {
+    if (!dragging) setInteractive(true);
+    return;
+  }
+  updateHitTest(e);
+  if (dragging || chatMode) return;
+  if (interactive) showQuickbar();
+  else hideQuickbar();
+}, { passive: true });
 
 // ---------- 拖动与戳 ----------
 let downAt = null; // {x, y, t, moved}
@@ -523,6 +544,20 @@ stage.addEventListener('pointercancel', endDrag);
 
 // ---------- 联机互动气泡（表情 / 文字 + 发送者名牌） ----------
 let bubbleHideTimer = null;
+let typingHideTimer = null;
+
+// 把浮层定位到立绘头顶（底边贴住立绘顶），与气泡一致
+function positionOverSprite(el) {
+  const r = sprite.getBoundingClientRect();
+  if (!r.width) {
+    // 立绘尚未加载：退到窗口上部中间
+    el.style.left = '50%';
+    el.style.top = '30px';
+    return;
+  }
+  el.style.left = Math.round(r.left + r.width / 2) + 'px';
+  el.style.top = Math.round(Math.max(2, r.top - 6)) + 'px';
+}
 
 function showBubble(nick, isHost, kind, data) {
   bubbleNameEl.textContent = (isHost ? '👑 ' : '') + String(nick || '玩家');
@@ -542,8 +577,166 @@ function showBubble(nick, isHost, kind, data) {
   window.pet.log('bubble <- ' + nick + (isHost ? '(host)' : '') + ' ' + kind + ' ' + data);
 }
 
+// 房间内他人正在输入的提示
+function showTyping(nick, on) {
+  if (typingHideTimer) {
+    clearTimeout(typingHideTimer);
+    typingHideTimer = null;
+  }
+  if (!on) {
+    typingHintEl.classList.remove('on');
+    return;
+  }
+  typingHintEl.textContent = String(nick || '有人') + ' 正在输入…';
+  positionOverSprite(typingHintEl);
+  typingHintEl.classList.add('on');
+  typingHideTimer = setTimeout(() => typingHintEl.classList.remove('on'), 6000);
+}
+
 window.pet.onLobbyChat((m) => {
+  if (m && m.kind === 'typing') {
+    showTyping(m.nick, m.data === '1');
+    return;
+  }
   showBubble(m && m.nick, !!(m && m.host), m && m.kind, m && m.data);
+});
+
+// ---------- 悬停快捷条（Bongo Cat 式：悬停即出，一键操作） ----------
+let quickbarOn = false;
+let quickbarHideTimer = null;
+
+function showQuickbar() {
+  if (quickbarOn) return;
+  quickbarOn = true;
+  quickbarEl.classList.add('on');
+  setInteractive(true); // 快捷条需要可点击
+  if (quickbarHideTimer) {
+    clearTimeout(quickbarHideTimer);
+    quickbarHideTimer = null;
+  }
+}
+
+function hideQuickbar() {
+  if (!quickbarOn) return;
+  quickbarHideTimer = setTimeout(() => {
+    quickbarHideTimer = null;
+    if (chatMode) return; // 正在打字时保持
+    quickbarOn = false;
+    quickbarEl.classList.remove('on');
+    setInteractive(false); // 恢复点击穿透
+  }, 600);
+}
+
+quickbarEl.addEventListener('mouseenter', () => {
+  if (quickbarHideTimer) {
+    clearTimeout(quickbarHideTimer);
+    quickbarHideTimer = null;
+  }
+});
+quickbarEl.addEventListener('mouseleave', () => hideQuickbar());
+quickbarEl.addEventListener('pointerdown', (e) => e.stopPropagation()); // 不触发拖动
+quickbarEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('.qb');
+  if (!btn) return;
+  e.stopPropagation();
+  const emo = btn.dataset.emo;
+  if (emo) {
+    window.pet.quickEmoji(emo);
+    return;
+  }
+  const act = btn.dataset.act;
+  if (act === 'chat') beginChat();
+  else if (act === 'rename') window.pet.quickRename();
+});
+
+// ---------- 桌宠内直接打字（Bongo Cat 键盘模式：输入即表演） ----------
+const DECO_CHARS = 'qwertyuiopasdfghjklzxcvbnmQWERTYUIOPASDFGHJKLZXCVBNM1234567890';
+let chatMode = false;
+let decoTimer = null;
+let lastTypingSent = 0;
+
+function startTypeDeco() {
+  stopTypeDeco();
+  const roll = () => {
+    let s = '';
+    for (let i = 0; i < 8; i++) s += DECO_CHARS[Math.floor(Math.random() * DECO_CHARS.length)];
+    typeDecoEl.textContent = s;
+  };
+  roll();
+  decoTimer = setInterval(roll, 110);
+}
+
+function stopTypeDeco() {
+  if (decoTimer) {
+    clearInterval(decoTimer);
+    decoTimer = null;
+  }
+  typeDecoEl.textContent = '';
+}
+
+function sendTyping(on) {
+  const now = Date.now();
+  if (on && now - lastTypingSent < 1500) return; // 节流，避免刷屏
+  lastTypingSent = now;
+  window.pet.sendLobbyTyping(on);
+}
+
+function beginChat() {
+  chatMode = true;
+  chatBoxEl.classList.add('on');
+  chatInputEl.value = '';
+  typeDecoEl.classList.remove('typing');
+  window.pet.focusWindow(); // 让桌宠窗口拿到键盘焦点（否则 input 收不到中文输入法）
+  chatInputEl.focus();
+  startTypeDeco();
+  window.pet.log('chat mode on');
+}
+
+function endChat(cancelled) {
+  chatMode = false;
+  chatBoxEl.classList.remove('on');
+  try {
+    chatInputEl.blur();
+  } catch {
+    /* ignore */
+  }
+  stopTypeDeco();
+  if (!cancelled) sendTyping(false);
+  window.pet.log('chat mode off, cancelled=' + !!cancelled);
+}
+
+chatInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    e.stopPropagation();
+    const v = chatInputEl.value.trim();
+    if (v) window.pet.sendLobbyText(v);
+    endChat(false);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    endChat(true);
+  }
+});
+
+chatInputEl.addEventListener('input', () => {
+  // 真的有字了才显示打字机装饰（避免和 placeholder 叠字）
+  typeDecoEl.classList.toggle('typing', !!chatInputEl.value.trim());
+  sendTyping(true);
+});
+
+// 快捷键唤起：主进程 Ctrl+Alt+M / Ctrl+Alt+E
+window.pet.onChatBegin(() => beginChat());
+window.pet.onQuickToggle(() => {
+  if (quickbarOn) hideQuickbar();
+  else showQuickbar();
+});
+window.pet.onQuickShow(() => showQuickbar()); // 测试钩子：强制显示快捷条
+
+// 房间状态（是否在互动房间里，决定点桌宠是打字还是戳一戳）
+let inRoom = false;
+window.pet.onLobbyState((s) => {
+  inRoom = !!(s && s.mode && s.mode !== 'idle');
 });
 
 // ---------- 初始化和事件 ----------

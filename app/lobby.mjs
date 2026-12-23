@@ -24,6 +24,9 @@ import dgram from 'node:dgram';
 import crypto from 'node:crypto';
 
 const UDP_PORT = 39324; // 发现应答端口（host 监听；guest 随机源端口探测）
+// 发现端口池：host 依次尝试占用其中之一，guest 向全部端口广播探测。
+// 这样同机开多个桌宠实例（或端口被别的程序占用）时，发现依然可用。
+const UDP_PORTS = [39324, 39325, 39326, 39327, 39328];
 const PING_MS = 5000;
 const KICK_MS = 10000; // host：超过该时长无消息 → 踢
 const DEAD_MS = 12000; // guest：超过该时长无 host 消息 → 判解散
@@ -175,11 +178,16 @@ export function createLobby({ nick, onUpdate, onChat }) {
               // 成员发言：房主本机显示 + 转发给除发送者外的所有人
               const p = players.get(joined);
               if (p) {
-                const kind = m.kind === 'emoji' ? 'emoji' : 'text';
+                const kind =
+                  m.kind === 'emoji' ? 'emoji' : m.kind === 'typing' ? 'typing' : 'text';
                 const data =
-                  kind === 'emoji'
-                    ? String(m.data || '').slice(0, EMOJI_MAX)
-                    : cleanNick(m.data).slice(0, TEXT_MAX);
+                  kind === 'typing'
+                    ? m.data === '1'
+                      ? '1'
+                      : '0'
+                    : kind === 'emoji'
+                      ? String(m.data || '').slice(0, EMOJI_MAX)
+                      : cleanNick(m.data).slice(0, TEXT_MAX);
                 if (data) {
                   const msg = { t: 'chat', id: joined, nick: p.nick, kind, data };
                   for (const q of players.values()) {
@@ -214,30 +222,52 @@ export function createLobby({ nick, onUpdate, onChat }) {
   }
 
   function startDiscovery(port) {
-    udp = dgram.createSocket('udp4');
-    // 房主被动响应探测；端口被占（如同机第二个大厅）时 TCP 直连仍可用，仅发现失效
-    udp.on('error', (e) => logLocal('lobby: discovery bind failed - ' + ((e && e.message) || e)));
-    udp.bind({ port: UDP_PORT, reuseAddr: true }, () => {
-      logLocal('lobby: discovery listening udp/' + UDP_PORT);
-    });
-    udp.on('message', (buf, rinfo) => {
-      let m;
-      try {
-        m = JSON.parse(buf.toString('utf8'));
-      } catch {
+    // 依次尝试发现端口池；全部占用时降级为"仅 TCP 直连"（仍可凭邀请码加入）
+    const attempt = (idx) => {
+      if (idx >= UDP_PORTS.length) {
+        logLocal('lobby: discovery unavailable (all udp ports busy), TCP 直连仍可用');
         return;
       }
-      if (m && m.t === 'discover' && (m.code === code || m.code === '*')) {
-        const reply = Buffer.from(
-          JSON.stringify({ t: 'found', code, port, nick: cleanNick(nick), count: players.size })
-        );
+      const s = dgram.createSocket('udp4');
+      let bound = false;
+      s.on('error', (e) => {
+        if (bound) {
+          logLocal('lobby: discovery socket error - ' + ((e && e.message) || e));
+          return;
+        }
+        logLocal(`lobby: discovery bind failed on udp/${UDP_PORTS[idx]} - ${((e && e.message) || e)}`);
         try {
-          udp.send(reply, rinfo.port, rinfo.address);
+          s.close();
         } catch {
           /* ignore */
         }
-      }
-    });
+        attempt(idx + 1);
+      });
+      s.bind({ port: UDP_PORTS[idx], reuseAddr: true }, () => {
+        bound = true;
+        udp = s;
+        logLocal('lobby: discovery listening udp/' + UDP_PORTS[idx]);
+        s.on('message', (buf, rinfo) => {
+          let m;
+          try {
+            m = JSON.parse(buf.toString('utf8'));
+          } catch {
+            return;
+          }
+          if (m && m.t === 'discover' && (m.code === code || m.code === '*')) {
+            const reply = Buffer.from(
+              JSON.stringify({ t: 'found', code, port, nick: cleanNick(nick), count: players.size })
+            );
+            try {
+              s.send(reply, rinfo.port, rinfo.address);
+            } catch {
+              /* ignore */
+            }
+          }
+        });
+      });
+    };
+    attempt(0);
   }
 
   (async () => {
@@ -380,7 +410,8 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
           emit();
         } else if (m.t === 'chat') {
           // 房主转发的互动消息（已排除发送者回环）
-          chatEmit({ id: m.id, nick: m.nick, kind: m.kind === 'emoji' ? 'emoji' : 'text', data: m.data });
+          const kind = m.kind === 'emoji' ? 'emoji' : m.kind === 'typing' ? 'typing' : 'text';
+          chatEmit({ id: m.id, nick: m.nick, kind, data: m.data });
         } else if (m.t === 'deny') {
           fail(m.msg || '加入被拒绝');
           return;
@@ -457,10 +488,12 @@ export function joinLobby({ code, nick, onUpdate, onChat }) {
     probeTimer = setInterval(() => {
       if (sock || closed || !udp) return;
       const msg = Buffer.from(JSON.stringify({ t: 'discover', code }));
-      try {
-        udp.send(msg, UDP_PORT, '255.255.255.255');
-      } catch {
-        /* ignore */
+      for (const p of UDP_PORTS) {
+        try {
+          udp.send(msg, p, '255.255.255.255');
+        } catch {
+          /* ignore */
+        }
       }
     }, 1500);
   });
@@ -568,10 +601,12 @@ export function scanLobbies() {
           clearInterval(iv);
           return;
         }
-        try {
-          udp.send(probe, UDP_PORT, '255.255.255.255');
-        } catch {
-          /* ignore */
+        for (const p of UDP_PORTS) {
+          try {
+            udp.send(probe, p, '255.255.255.255');
+          } catch {
+            /* ignore */
+          }
         }
         if (++n >= 3) {
           clearInterval(iv);

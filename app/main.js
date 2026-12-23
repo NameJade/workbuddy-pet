@@ -20,6 +20,10 @@ const POLL_MS = 1500; // 仅在 worker 不可用时的回退轮询间隔
 const BOSS_SHORTCUT = 'CommandOrControl+Alt+B';
 const BOSS_SHORTCUT_LABEL = 'Ctrl+Alt+B';
 
+// Bongo Cat 式快捷键族：Ctrl+Alt+M 唤起桌宠内打字，Ctrl+Alt+E 开关快捷条
+const CHAT_SHORTCUT = 'CommandOrControl+Alt+M';
+const EMOJI_SHORTCUT = 'CommandOrControl+Alt+E';
+
 // 用户数据目录（固定路径，不受产品名影响）；WBPET_USERDATA 用于隔离测试（看门狗同步感知）
 const USER_DATA_DIR = process.env.WBPET_USERDATA || path.join(app.getPath('appData'), 'wb-pet');
 app.setPath('userData', USER_DATA_DIR);
@@ -42,6 +46,7 @@ const DEFAULTS = {
   usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
   userQuit: false, // 本轮 WorkBuddy 会话内被用户手动退出（伴生脚本据此跳过自动拉起）
   nick: '', // 联机大厅昵称（首次使用时输入）
+  charNames: {}, // 角色自定义名：{charId: 自定义名}
   layoutVer: 2, // 窗口几何版本：v2 起窗口顶部含气泡区（120px），旧位置记忆作废
 };
 
@@ -549,6 +554,15 @@ function setChar(id) {
   log('char ->', next.id, JSON.stringify({ nx, ny, nw, nh: nh + BUBBLE_AREA }));
 }
 
+// ---------- 角色显示名 ----------
+// 自定义名优先（config.charNames），留空或删除则回落到 chars.mjs 的原名
+function displayCharName(charOrId) {
+  const c = typeof charOrId === 'string' ? getChar(charOrId) : charOrId;
+  if (!c) return '';
+  const custom = state.charNames && state.charNames[c.id];
+  return custom && String(custom).trim() ? String(custom).trim() : c.name;
+}
+
 // ---------- 大小 ----------
 const SIZES = [
   { id: 0.55, name: '小' },
@@ -640,6 +654,14 @@ function lobbyUpdate(s) {
   lobbyState.players = Array.isArray(s.players) ? s.players : [];
   lobbyState.error = s.error || null;
   log('lobby ->', lobbyState.mode, lobbyState.code || '', lobbyState.players.length + '人', lobbyState.error || '');
+  // 推送房间状态给渲染层（决定点桌宠是打字还是戳一戳）
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('lobby-state', {
+      mode: lobbyState.mode,
+      code: lobbyState.code,
+      players: lobbyState.players,
+    });
+  }
 }
 
 // 收到互动消息（房主转发/自己发出）→ 桌宠头顶气泡
@@ -673,6 +695,11 @@ function scanNearby() {
 }
 
 function sendChatRateLimited(kind, data) {
+  if (kind === 'typing') {
+    // 输入状态实时性优先，不做频控
+    sendLobbyChat('typing', data);
+    return;
+  }
   const now = Date.now();
   if (now - lastChatAt < 2000) {
     log('chat rate limited, drop', kind, data);
@@ -727,7 +754,7 @@ function promptLobbyInput(mode) {
     autoHideMenuBar: true,
     alwaysOnTop: true,
     center: true,
-    title: mode === 'code' ? '加入大厅' : '联机昵称',
+    title: mode === 'code' ? '加入大厅' : mode === 'text' ? '发消息' : mode === 'rename' ? '重命名角色' : '联机昵称',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -739,7 +766,9 @@ function promptLobbyInput(mode) {
   lobbyWin.webContents.once('did-finish-load', () => {
     if (lobbyWin && !lobbyWin.isDestroyed()) {
       lobbyWin.focus();
-      lobbyWin.webContents.send('lobby-prefill', mode === 'nick' ? state.nick || '' : '');
+      const prefill =
+        mode === 'nick' ? state.nick || '' : mode === 'rename' ? displayCharName(state.char) : '';
+      lobbyWin.webContents.send('lobby-prefill', prefill);
       log('lobby input win opened, mode', mode);
     }
   });
@@ -887,19 +916,35 @@ function showMenu() {
     { type: 'separator' },
     {
       label: '角色',
-      submenu: CHARS.map((c) => ({
-        label: c.name,
-        type: 'radio',
-        checked: c.id === state.char,
-        click: () => {
-          // 手动选角色时关掉随机轮换，避免半小时后被换掉
-          if (state.autoChar) {
-            state.autoChar = false;
-            saveState();
-          }
-          setChar(c.id);
+      submenu: [
+        ...CHARS.map((c) => ({
+          label: displayCharName(c),
+          type: 'radio',
+          checked: c.id === state.char,
+          click: () => {
+            // 手动选角色时关掉随机轮换，避免半小时后被换掉
+            if (state.autoChar) {
+              state.autoChar = false;
+              saveState();
+            }
+            setChar(c.id);
+          },
+        })),
+        { type: 'separator' },
+        {
+          label: '✏️ 重命名当前角色…',
+          click: () => promptLobbyInput('rename'),
         },
-      })),
+        {
+          label: '↺ 恢复默认名',
+          click: () => {
+            state.charNames = state.charNames || {};
+            delete state.charNames[state.char];
+            saveState();
+            log('char name reset ->', displayCharName(state.char));
+          },
+        },
+      ],
     },
     {
       label: '每 30 分钟随机换角色',
@@ -1016,6 +1061,45 @@ ipcMain.on('pet:set-nick', (_e, v) => setNick(v));
 ipcMain.on('pet:set-lobby-code', (_e, v) => setLobbyCode(v));
 ipcMain.on('pet:close-lobby-input', () => {
   if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+});
+
+// 角色改名：存 config.charNames（按角色 id），留空则恢复默认名
+ipcMain.on('pet:set-char-name', (_e, v) => {
+  const name = String(v || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 20);
+  state.charNames = state.charNames || {};
+  if (name) state.charNames[state.char] = name;
+  else delete state.charNames[state.char];
+  saveState();
+  log('char renamed ->', state.char, '=>', displayCharName(state.char));
+  if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+});
+
+// 快捷条一键发表情
+ipcMain.on('pet:quick-emoji', (_e, e) => {
+  const s = String(e || '').slice(0, 16);
+  if (s) sendChatRateLimited('emoji', s);
+});
+
+// 快捷条「✏️」→ 重命名当前角色
+ipcMain.on('pet:quick-rename', () => promptLobbyInput('rename'));
+
+// 桌宠内直接打字发送
+ipcMain.on('pet:send-text', (_e, t) => {
+  const s = String(t || '').trim().slice(0, 60);
+  if (s) sendChatRateLimited('text', s);
+});
+
+// 「正在输入」状态同步（不走频控，实时性优先）
+ipcMain.on('pet:send-typing', (_e, on) => {
+  sendLobbyChat('typing', on ? '1' : '0');
+});
+
+// 聚焦主窗口（桌宠内打字需要窗口拿到键盘焦点）
+ipcMain.on('pet:focus-window', () => {
+  if (win && !win.isDestroyed()) {
+    win.focus();
+    win.setAlwaysOnTop(true);
+  }
 });
 
 // 互动消息（表情/文字）：频控 2 秒防刷屏，转发到当前大厅（房主广播全员）
@@ -1141,6 +1225,27 @@ app.whenReady().then(() => {
       log('boss key register error', (e && e.message) || e);
     }
 
+    // 互动快捷键：Ctrl+Alt+M 桌宠内打字 / Ctrl+Alt+E 快捷条
+    try {
+      const okChat = globalShortcut.register(CHAT_SHORTCUT, () => {
+        if (win && !win.isDestroyed()) {
+          win.focus();
+          win.webContents.send('chat-begin');
+        }
+      });
+      log('chat key register', CHAT_SHORTCUT, okChat ? 'ok' : 'FAILED');
+    } catch (e) {
+      log('chat key register error', (e && e.message) || e);
+    }
+    try {
+      const okEmoji = globalShortcut.register(EMOJI_SHORTCUT, () => {
+        if (win && !win.isDestroyed()) win.webContents.send('quick-toggle');
+      });
+      log('quickbar key register', EMOJI_SHORTCUT, okEmoji ? 'ok' : 'FAILED');
+    } catch (e) {
+      log('quickbar key register error', (e && e.message) || e);
+    }
+
     // 锁屏时暂停统计轮询
     try {
       powerMonitor.on('lock-screen', () => {
@@ -1210,6 +1315,27 @@ app.whenReady().then(() => {
     // 测试钩子：WBPET_LOBBY_SCAN=1 启动后自动扫描附近大厅并记录日志
     if (process.env.WBPET_LOBBY_SCAN) {
       setTimeout(() => scanNearby(), 8000);
+    }
+    // 测试钩子：WBPET_CHAR_NAME=<名字> 启动即把当前角色改名
+    if (process.env.WBPET_CHAR_NAME) {
+      const nm = cleanNickForLobby(process.env.WBPET_CHAR_NAME);
+      state.charNames = state.charNames || {};
+      state.charNames[state.char] = nm;
+      saveState();
+      log('char renamed ->', state.char, '=>', displayCharName(state.char));
+    }
+    // 测试钩子：WBPET_QUICKBAR=1 启动后强制显示悬停快捷条（配合截图自测）
+    if (process.env.WBPET_QUICKBAR) {
+      setTimeout(() => win.webContents.send('quick-show'), 5000);
+    }
+    // 测试钩子：WBPET_CHAT_BOX=1 启动后强制打开桌宠内打字框（配合截图自测）
+    if (process.env.WBPET_CHAT_BOX) {
+      setTimeout(() => win.webContents.send('chat-begin'), 6000);
+    }
+    // 测试钩子：WBPET_TYPING=1 加入房间后持续发"正在输入"状态（便于截图验证）
+    if (process.env.WBPET_TYPING) {
+      setTimeout(() => sendLobbyChat('typing', '1'), 9000);
+      setInterval(() => sendLobbyChat('typing', '1'), 3000);
     }
 
     // 屏幕变化时：停靠状态回到左下角；有记忆位置则保留位置、纠正尺寸

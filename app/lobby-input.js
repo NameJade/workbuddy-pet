@@ -1,11 +1,11 @@
-// 联机输入窗脚本：mode 由 URL query 决定（nick=昵称 / code=大厅码 / text=文字消息）
+// 联机输入窗脚本：mode 由 URL query 决定（nick=昵称 / code=大厅码 / text=文字消息 / rename=角色改名）
 const q = document.getElementById('q');
 const ok = document.getElementById('ok');
 const label = document.getElementById('label');
 const tip = document.getElementById('tip');
 
 const params = new URLSearchParams(location.search);
-const mode = params.get('mode') === 'code' ? 'code' : params.get('mode') === 'text' ? 'text' : 'nick';
+const mode = ['code', 'text', 'rename'].includes(params.get('mode')) ? params.get('mode') : 'nick';
 
 if (window.pet && window.pet.log) window.pet.log('lobby-input loaded, mode=' + mode);
 
@@ -19,6 +19,11 @@ if (mode === 'code') {
   tip.textContent = '60 字以内，发送后大厅里所有桌宠头顶都会冒出气泡';
   q.placeholder = '说点什么…';
   q.maxLength = 60;
+} else if (mode === 'rename') {
+  label.textContent = '角色名：';
+  tip.textContent = '给当前桌宠角色起个名字（留空恢复默认名）';
+  q.placeholder = '例如 我的大肥鱼';
+  q.maxLength = 20;
 } else {
   tip.textContent = '大厅里会显示这个名字（最多 20 字）';
   q.placeholder = '最多 20 字';
@@ -46,6 +51,12 @@ function submit() {
     if (v && window.pet && window.pet.sendLobbyChat) {
       window.pet.log('lobby-input chat -> ' + v);
       window.pet.sendLobbyChat('text', v.slice(0, 60));
+    }
+    if (window.pet && window.pet.closeLobbyInput) window.pet.closeLobbyInput();
+  } else if (mode === 'rename') {
+    if (window.pet && window.pet.setCharName) {
+      window.pet.log('lobby-input rename -> ' + v);
+      window.pet.setCharName(v.slice(0, 20));
     }
     if (window.pet && window.pet.closeLobbyInput) window.pet.closeLobbyInput();
   } else {
