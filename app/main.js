@@ -2,7 +2,7 @@
 // - 无边框透明置顶小窗，默认停靠桌面左下角
 // - 数据只读 ~/.workbuddy/workbuddy.db，不联网、不需要凭证
 // - 逐像素命中测试：角色轮廓内可交互（拖动/右键），其余区域点击穿透
-import { app, BrowserWindow, Menu, ipcMain, screen, globalShortcut, powerMonitor } from 'electron';
+import { app, BrowserWindow, Menu, ipcMain, screen, globalShortcut, powerMonitor, clipboard } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CHARS, PET_HEIGHT, getChar } from './chars.mjs';
 import { readStats } from './stats.mjs';
+import { hostLobby, guestJoin, stopLobby, setLobbyLogger } from './lobby.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(__dirname, 'wb-pet.log');
@@ -19,8 +20,9 @@ const POLL_MS = 1500; // 仅在 worker 不可用时的回退轮询间隔
 const BOSS_SHORTCUT = 'CommandOrControl+Alt+B';
 const BOSS_SHORTCUT_LABEL = 'Ctrl+Alt+B';
 
-// 用户数据目录（固定路径，不受产品名影响）
-app.setPath('userData', path.join(app.getPath('appData'), 'wb-pet'));
+// 用户数据目录（固定路径，不受产品名影响）；WBPET_USERDATA 用于隔离测试（看门狗同步感知）
+const USER_DATA_DIR = process.env.WBPET_USERDATA || path.join(app.getPath('appData'), 'wb-pet');
+app.setPath('userData', USER_DATA_DIR);
 const CONFIG_FILE = path.join(app.getPath('userData'), 'config.json');
 const EXIT_FLAG = path.join(app.getPath('userData'), 'exit.flag');
 
@@ -39,7 +41,13 @@ const DEFAULTS = {
   balance: 2000, // 剩余余额（可手动设置，之后的消耗自动扣减）
   usedBase: null, // 设置余额时的累计消耗基线，用于计算新增消耗
   userQuit: false, // 本轮 WorkBuddy 会话内被用户手动退出（伴生脚本据此跳过自动拉起）
+  nick: '', // 联机大厅昵称（首次使用时输入）
 };
+
+// ---------- 联机大厅（内存态，不落盘；nick 持久化在 config） ----------
+let lobbyHandle = null; // host/guest 句柄
+let pendingLobbyAction = null; // 昵称设置完成后要继续的动作
+const lobbyState = { mode: 'idle', code: null, players: [], error: null };
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args.join(' ')}`;
@@ -603,6 +611,101 @@ function setBalance(n) {
   });
 }
 
+// ---------- 联机大厅 ----------
+setLobbyLogger((...args) => log(...args));
+
+function lobbyUpdate(s) {
+  lobbyState.mode = s.state === 'hosting' || s.state === 'joined' ? s.state : 'idle';
+  lobbyState.code = s.code || null;
+  lobbyState.players = Array.isArray(s.players) ? s.players : [];
+  lobbyState.error = s.error || null;
+  log('lobby ->', lobbyState.mode, lobbyState.code || '', lobbyState.players.length + '人', lobbyState.error || '');
+}
+
+function startHostLobby() {
+  lobbyHandle = hostLobby({ nick: state.nick, onUpdate: lobbyUpdate });
+}
+
+function startJoinLobby(code) {
+  lobbyHandle = guestJoin({ code, nick: state.nick, onUpdate: lobbyUpdate });
+}
+
+function lobbyStop() {
+  if (lobbyHandle) {
+    lobbyHandle = null;
+    stopLobby();
+    lobbyState.mode = 'idle';
+    lobbyState.code = null;
+    lobbyState.players = [];
+    log('lobby stopped by user');
+  }
+}
+
+// 有昵称就直接执行；没有先弹昵称窗，保存后自动继续
+function ensureNickThen(action) {
+  if (state.nick) return action();
+  pendingLobbyAction = action;
+  promptLobbyInput('nick');
+}
+
+// 通用输入小窗（昵称 / 大厅码）
+let lobbyWin = null;
+function promptLobbyInput(mode) {
+  if (lobbyWin && !lobbyWin.isDestroyed()) {
+    lobbyWin.focus();
+    return;
+  }
+  lobbyWin = new BrowserWindow({
+    width: 380,
+    height: 150,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    autoHideMenuBar: true,
+    alwaysOnTop: true,
+    center: true,
+    title: mode === 'code' ? '加入大厅' : '联机昵称',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  lobbyWin.setMenu(null);
+  lobbyWin.loadFile(path.join(__dirname, 'lobby-input.html'), { query: { mode } });
+  lobbyWin.webContents.once('did-finish-load', () => {
+    if (lobbyWin && !lobbyWin.isDestroyed()) {
+      lobbyWin.focus();
+      lobbyWin.webContents.send('lobby-prefill', mode === 'nick' ? state.nick || '' : '');
+      log('lobby input win opened, mode', mode);
+    }
+  });
+  lobbyWin.on('closed', () => {
+    lobbyWin = null;
+  });
+}
+
+function cleanNickForLobby(n) {
+  return String(n || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 20);
+}
+
+function setNick(n) {
+  state.nick = String(n || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 20);
+  saveState();
+  log('nick set ->', state.nick);
+  if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+  const action = pendingLobbyAction;
+  pendingLobbyAction = null;
+  if (action) action();
+}
+
+function setLobbyCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  if (lobbyWin && !lobbyWin.isDestroyed()) lobbyWin.close();
+  if (c) startJoinLobby(c);
+}
+
 function showMenu() {
   const s = lastStats;
   const info =
@@ -633,9 +736,44 @@ function showMenu() {
     }
   }
 
+  // 联机大厅（局域网）：状态行 + 玩家列表只读行 + 操作
+  const lb = lobbyState;
+  const lobbyRows = [];
+  if (lb.mode === 'idle') {
+    lobbyRows.push({
+      label: '🤝 创建大厅',
+      click: () => ensureNickThen(() => startHostLobby()),
+    });
+    lobbyRows.push({
+      label: '🤝 用大厅码加入…',
+      click: () => ensureNickThen(() => promptLobbyInput('code')),
+    });
+    if (lb.error) lobbyRows.push({ label: `  ⚠ ${lb.error}`, enabled: false });
+  } else {
+    const who = lb.mode === 'hosting' ? '大厅' : '已加入';
+    lobbyRows.push({ label: `🤝 ${who} ${lb.code}（${lb.players.length} 人）`, enabled: false });
+    for (const p of lb.players.slice(0, 8)) {
+      lobbyRows.push({ label: `  ${p.host ? '👑' : '🟢'} ${p.nick}`, enabled: false });
+    }
+    if (lb.players.length > 8) lobbyRows.push({ label: `  … 共 ${lb.players.length} 人`, enabled: false });
+    lobbyRows.push({
+      label: '📋 复制邀请码',
+      click: () => {
+        clipboard.writeText(lb.code || '');
+        log('lobby code copied ->', lb.code);
+      },
+    });
+    lobbyRows.push({
+      label: lb.mode === 'hosting' ? '解散大厅' : '离开大厅',
+      click: () => lobbyStop(),
+    });
+  }
+
   const template = [
     { label: info, enabled: false },
     ...dataRows,
+    { type: 'separator' },
+    ...lobbyRows,
     { type: 'separator' },
     {
       label: '角色',
@@ -764,6 +902,9 @@ ipcMain.on('pet:set-balance', (_e, v) => {
   if (quotaWin && !quotaWin.isDestroyed()) quotaWin.close();
 });
 
+ipcMain.on('pet:set-nick', (_e, v) => setNick(v));
+ipcMain.on('pet:set-lobby-code', (_e, v) => setLobbyCode(v));
+
 ipcMain.on('pet:log', (_e, msg) => {
   log('renderer:', msg);
 });
@@ -833,7 +974,7 @@ function startWatchdog() {
     } catch {
       /* 不存在也正常 */
     }
-    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', WBPET_PID: String(process.pid), WBPET_DIR: __dirname };
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', WBPET_PID: String(process.pid), WBPET_DIR: __dirname, WBPET_USERDATA: USER_DATA_DIR };
     const child = spawn(process.execPath, [path.join(__dirname, 'watchdog.mjs')], {
       detached: true,
       stdio: 'ignore',
@@ -918,6 +1059,18 @@ app.whenReady().then(() => {
       }, 1500);
     }
 
+    // 测试钩子：WBPET_LOBBY_HOST=1 启动即创建大厅（配 WBPET_LOBBY_NICK 指定昵称）
+    if (process.env.WBPET_LOBBY_HOST) {
+      state.nick = cleanNickForLobby(process.env.WBPET_LOBBY_NICK || state.nick || '房主');
+      setTimeout(() => startHostLobby(), 2500);
+    }
+    // 测试钩子：WBPET_LOBBY_JOIN=<CODE> 启动即加入大厅（配 WBPET_LOBBY_NICK 指定昵称）
+    if (process.env.WBPET_LOBBY_JOIN) {
+      state.nick = cleanNickForLobby(process.env.WBPET_LOBBY_NICK || state.nick || '玩家');
+      const code = String(process.env.WBPET_LOBBY_JOIN).trim().toUpperCase();
+      setTimeout(() => startJoinLobby(code), 4000); // 等房主先起
+    }
+
     // 屏幕变化时：停靠状态回到左下角；有记忆位置则保留位置、纠正尺寸
     const redock = () => {
       if (!win || win.isDestroyed()) return;
@@ -962,6 +1115,12 @@ app.whenReady().then(() => {
     // 正常退出标记：看门狗看到后不再拉起并自行退出
     try {
       fs.writeFileSync(EXIT_FLAG, String(Date.now()));
+    } catch {
+      /* ignore */
+    }
+    // 联机大厅清理：房主向所有加入者发 bye 后关闭；加入者直接断开（房主侧按掉线处理）
+    try {
+      lobbyStop();
     } catch {
       /* ignore */
     }

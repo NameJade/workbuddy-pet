@@ -6,7 +6,11 @@ import path from 'node:path';
 
 const pid = Number(process.env.WBPET_PID || 0);
 const dir = process.env.WBPET_DIR || '';
-const flagFile = path.join(process.env.APPDATA || '', 'wb-pet', 'exit.flag');
+// exit.flag 与主进程 userData 同目录（WBPET_USERDATA 隔离测试时两者一致，避免误判）
+const flagFile = path.join(
+  process.env.WBPET_USERDATA || path.join(process.env.APPDATA || '', 'wb-pet'),
+  'exit.flag'
+);
 const logFile = path.join(dir, 'watchdog.log');
 const exe = process.execPath; // electron.exe
 
