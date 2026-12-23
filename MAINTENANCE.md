@@ -35,6 +35,9 @@ electron ./app
 | `WBPET_QUOTA_WIN=1` | 自动弹余额设置窗（配 `WBPET_QUOTA_TESTVAL` 自动填值） |
 | `WBPET_WB_NAME=<exe>` | 覆盖 WorkBuddy 进程名（默认 `WorkBuddy-app.exe`） |
 | `WBPET_WB_FAKESEEN=1` | 配合上面：假装见过 WorkBuddy，测"跟随退出" |
+| `WBPET_USERDATA=<dir>` | 重定向 userData（多实例隔离测试）；看门狗 exit.flag 路径同步生效，不再误判重启 |
+| `WBPET_LOBBY_HOST=1` | 启动即创建大厅（配 `WBPET_LOBBY_NICK` 指定昵称），方便双实例联机自测 |
+| `WBPET_LOBBY_JOIN=<码>` | 启动 4 秒后自动加入指定大厅（配 `WBPET_LOBBY_NICK`） |
 | `WBPET_BOSS_TEST` / 隔离 userData | 见下 |
 
 ### 隔离测试注意事项
@@ -54,9 +57,22 @@ electron ./app
 - **tar 打包中文文件名会乱码**（Windows 解压出空白名）→ 必须用 `package_share.py`（Python zipfile，UTF-8 flag）
 - **zip 不能套外层目录**，解压即 `app/ runtime/ 安装WorkBuddy桌宠.vbs`
 - `.vbs` 安装脚本必须 **GBK/ANSI 编码**（UTF-8 的 vbs 中文会报错）；`.cjs` 文件作为 `<script src>` 在 file:// 页面里不执行，要用 `.js`
+- **`share.txt`（本机指向 share 目录）必须 ANSI/GBK 编码写**：update.ps1 用默认编码读，UTF-8 写入的中文路径（用户名）会变乱码 → 版本比对被跳过。用 PowerShell `Set-Content` 默认编码写，别用 `-Encoding ASCII`（中文变 `???`）
+- **发布升级本机时先改 `share.txt` 再动 `version.txt`**：伴生每 5s 检测，桌宠退出后可能被旧 share（旧版本）抢先拉起并降级同步
+- **桌宠正常退出（before-quit）总是写 `exit.flag`，伴生本轮不再拉起**：想再拉起要删掉 `%APPDATA%\wb-pet\exit.flag`；该 flag 只在伴生进程启动时清除
+- **WorkBuddy 会话的工具环境带 `ELECTRON_RUN_AS_NODE=1`**：由此环境直接启动 electron 会以 Node 模式报 `BrowserWindow` 导出错误；需临时 vbs 用 `WshShell.Environment("PROCESS").Remove` 清掉再启动，或让伴生/用户双击（干净环境）
 - 呆毛呼吸动画被裁 → `renderer.mjs` 顶部预留 `FIT_PAD_TOP=4`
 - `usedBase`（余额基线）在统计库被重置后会错位 → 已有 `used < usedBase` 重锚逻辑
 - 老板键冲突时注册会失败（`boss key register FAILED`），不影响其他功能
+
+## 联机大厅（v1.2.0+，局域网）
+
+- 入口：右键菜单「创建大厅 / 用大厅码加入」；首次使用弹昵称窗（存 `config.nick`）
+- 架构（`app/lobby.mjs`，纯 Node 内置模块）：房主 TCP 随机端口监听 + UDP 39324 **被动应答**探测（guest 随机源端口广播 `discover`，房主单播回 `found`——多 guest 不抢端口）；6 位大厅码（去混淆字母表）
+- 协议：JSON 行（`\n` 分隔）。c→h: `join/ping/leave`；h→c: `welcome/roster/pong/deny/bye`
+- 心跳：guest 每 5s ping，房主回 pong（**必须回**，否则 guest 12s 误判房主死亡）；房主 10s 无消息踢人；人数上限 8，昵称查重（重复 join 幂等）
+- 解散：房主 stop 给全员发 `bye`；guest 收 bye/断开回 idle；退出桌宠时 before-quit 自动清理
+- 菜单实时性：roster 推送更新内存，右键打开菜单即最新快照（菜单打开期间不重绘）
 
 ## 运行时行为速查
 
